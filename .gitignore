@@ -1,0 +1,24 @@
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# 虚拟环境
+.venv/
+venv/
+
+# 上传 / 临时文件
+.uploads/
+*.tmp
+*.log
+
+# 本地截图、IDE 与系统文件
+.screenshots/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# 录屏等大文件（按课程要求单独提交到 docs/video/）
+docs/video/*.mp4

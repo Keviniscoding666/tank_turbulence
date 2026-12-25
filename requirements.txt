@@ -1,0 +1,4 @@
+# 坦克动荡 Tank Turbulence
+# 图形界面仅需 pygame；CLI 版、测试与 benchmark 全部使用 Python 标准库（零第三方依赖）。
+# Python 3.10+
+pygame>=2.0.0
