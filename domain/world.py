@@ -3,10 +3,10 @@
 核心规则对齐参考项目：
   - Arena 生成完美迷宫，墙是格间线段；FineGraph 为精细像素寻路图。
   - 坦克连续像素坐标，车头与炮口始终同向（angle 同步 heading）；子弹连续飞行，碰墙镜面反弹。
-  - 子弹一击必杀、击毁计胜场；无限对局不设上限：每次击毁 1 秒后换新地图进入下一回合，
-    胜场持续累计，直到玩家主动退出。
-  - 不误伤队友（队友概念仅保留接口，1v1 中不存在）；刚出膛的子弹不伤发射者，
-    反弹后的子弹可以打死发射者自己（参考 checkShellTankCollision）。
+  - 子弹一击必杀、命中即淘汰出本局；场上只剩 ≤1 辆存活坦克时才结束本局，
+    1 秒后换新地图进入下一回合，最后存活者记 1 胜场，胜场持续累计直到玩家主动退出。
+  - 不误伤同队队友（单人模式三名坦克各属独立队伍，AI 之间也可互相命中）；
+    刚出膛的子弹不伤发射者，反弹后的子弹可以打死发射者自己（参考 checkShellTankCollision）。
   - 提供 shot_outcome() 弹道模拟：AI 开火前检查「能否命中敌人且不会先打到自己」。
 """
 from __future__ import annotations
@@ -45,7 +45,7 @@ class World:
             "self_kills": {"player": 0, "enemy": 0},
         }
         self.death_sites: dict[str, tuple[float, float]] = {}
-        self.round_no = 1                      # 当前是这一局里的第几次对决（每次击毁换图并 +1）
+        self.round_no = 1                      # 当前是第几局（本局只剩 ≤1 辆存活坦克才换图并 +1）
         self._round_reset_at: float | None = None  # 非 None 表示正在 1s 换图过渡
         self.deterministic_rounds = False      # 测试可置 True：每回合换图使用递增 seed 保证可复现
         self._elapsed = 0.0
@@ -322,42 +322,39 @@ class World:
                 break
         return skip + consumed
 
-    def drive_manual(self, tid: str, dx: float, dy: float, dt: float,
-                     speed: float = 85.0, turn_rate: float = 16.0) -> bool:
-        """双人模式 P2：WASD 方向驾驶（车头/炮口转向输入方向并沿输入方向移动）。
+    def drive_manual(self, tid: str, turn: float, throttle: float, dt: float,
+                     speed: float = 85.0, turn_rate: float = 3.2) -> bool:
+        """双人模式 P2：坦克式驾驶（A/D 原地转向，W/S 沿车头前进/后退）。
 
-        支持贴墙单轴滑动；方向为 0 时原地不动（保留当前车头朝向）。
+        turn<0 逆时针（A）、turn>0 顺时针（D）；throttle>0 前进（W）、
+        throttle<0 后退（S）。车头与炮口始终同向（angle=heading），
+        移动不改变车头朝向；转向与移动都受炮口碰撞体积约束，炮口不能穿墙。
+        返回本帧是否发生了转向或移动。
         """
         tank = self.tanks.get(tid)
         if not tank or not tank.alive or self._round_reset_at is not None:
             return False
-        mag = math.hypot(dx, dy)
-        if mag < 1e-6 or dt <= 0:
+        if dt <= 0:
             return False
-        ux, uy = dx / mag, dy / mag
-        desired = math.atan2(uy, ux)
-        self._rotate_toward_safe(tank, desired, turn_rate * dt)
+        moved = False
+        # 1) 原地旋转：屏幕坐标 y 向下，heading 减小=逆时针，增大=顺时针
+        if abs(turn) > 1e-6:
+            step_turn = max(-1.0, min(1.0, turn)) * turn_rate * dt
+            desired = tank.heading + step_turn
+            rotated = self._rotate_toward_safe(tank, desired, turn_rate * dt)
+            moved = moved or abs(rotated) > 1e-6
+        # 2) 沿车头前进/后退：车头/炮口不随行进方向翻转
         tank.move_heading = tank.heading
-        step = speed * dt
-        facing = tank.heading
-        if self.arena.tank_can_advance(tank.x, tank.y, desired, step,
-                                       facing=facing):
-            tank.x += ux * step
-            tank.y += uy * step
-            self._sync_cell(tank)
-            return True
-        # 贴墙滑动：斜向输入被挡时尝试单轴移动（同样受炮口碰撞约束）
-        for mx, my in ((ux, 0.0), (0.0, uy)):
-            m = math.hypot(mx, my)
-            if m > 1e-6:
-                ang = math.atan2(my, mx)
-                if self.arena.tank_can_advance(tank.x, tank.y, ang, step,
-                                               facing=facing):
-                    tank.x += mx / m * step
-                    tank.y += my / m * step
-                    self._sync_cell(tank)
-                    return True
-        return False
+        if abs(throttle) > 1e-6:
+            move_dir = tank.heading if throttle > 0 else tank.heading + math.pi
+            step = speed * min(1.0, abs(throttle)) * dt
+            if self.arena.tank_can_advance(tank.x, tank.y, move_dir, step,
+                                           facing=tank.heading):
+                tank.x += math.cos(move_dir) * step
+                tank.y += math.sin(move_dir) * step
+                self._sync_cell(tank)
+                moved = True
+        return moved
 
     def _sync_cell(self, tank: Tank) -> None:
         old = tank.pos
@@ -493,6 +490,8 @@ class World:
                     continue
                 if tank.id == shooter_id and bounces == 0:
                     continue
+                if tank.team == shooter.team and tank.id != shooter_id:
+                    continue
                 if self.arena.circle_hits_tank(px, py, ang, tank.x, tank.y, tank.heading):
                     if tank.id == shooter_id:
                         return "self"
@@ -504,19 +503,20 @@ class World:
         if tank and tank.alive:
             tank.ammo = min(MAX_SHELLS, tank.ammo + 1)
 
-    # ---- 一击必杀 / 计分 / 每回合换图 / 终局 ----
+    # ---- 一击必杀 / 淘汰 / 本局结束换图 ----
     def apply_hit(self, target: Tank, source_id: str | None = None) -> int:
-        """子弹命中：一击必杀。自己反弹的子弹打死自己不计分（self_kill）。
+        """子弹命中：一击必杀，命中者本局淘汰，不立即结束本局。
 
-        无限对局：每次击毁 1 秒后都进入下一回合——随机换一张新地图、
-        保留累计胜场与统计、双方在新图重新开始，直到玩家主动退出。
+        自己反弹的子弹打死自己不计分（self_kill）。仅当场上只剩 ≤1 辆存活坦克时
+        本局才结束：1 秒后换新地图，所有坦克重开，最后存活者记 1 胜场，
+        胜场与统计保留，直到玩家主动退出。
         """
         if (not target or not target.alive
                 or self._round_reset_at is not None):
             return 0
         target.alive = False
         target.fire_cd = 0.0
-        target.respawn_in = RESPAWN_DELAY
+        target.respawn_in = 0.0        # 本局内不再复活，等本局结束换图时统一重开
         self.death_sites[target.id] = (target.x, target.y)
         pos = (round(target.x, 1), round(target.y, 1))
         self._emit(Ev.DAMAGE_APPLIED, target.id, {
@@ -531,16 +531,20 @@ class World:
                 self.stats["self_kills"].get(target.team, 0) + 1
         elif source and source.team != target.team:
             killer_team = source.team
-            self.scores[killer_team] = self.scores.get(killer_team, 0) + 1
-            source.score += 1
         self._emit(Ev.TANK_DIED, target.id, {
             "by": source_id or "", "team": target.team,
             "killer_team": killer_team or "", "self_kill": self_kill,
             "pos": pos, "scores": dict(self.scores),
         })
-        # 本回合结束：1 秒后换新地图开始下一次对决（胜场比分保留，无上限）
-        self._round_reset_at = self._elapsed + RESPAWN_DELAY
-        self.bullets.clear()
+        # 本局结束条件：只剩 ≤1 辆存活坦克（最后存活者赢得本局）
+        survivors = [t for t in self.tanks.values() if t.alive]
+        if len(survivors) <= 1:
+            if survivors:
+                winner = survivors[0]
+                self.scores[winner.team] = self.scores.get(winner.team, 0) + 1
+                winner.score += 1
+            self._round_reset_at = self._elapsed + RESPAWN_DELAY
+            self.bullets.clear()
         return 1
 
     # ---- 子弹物理：飞行 / 镜面反弹 / 命中 ----

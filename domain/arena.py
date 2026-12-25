@@ -245,11 +245,17 @@ class Arena:
         return None
 
     @staticmethod
-    def _push_off(hx: float, hy: float, angle: float, margin: float) -> tuple[float, float]:
-        """把反弹点沿新方向推离墙面 margin+eps，避免下一帧起点贴在碰撞面上反复触发。"""
-        eps = 0.8
-        d = margin + eps
-        return (hx + math.cos(angle) * d, hy + math.sin(angle) * d)
+    def _push_off(hx: float, hy: float, center: float, horizontal: bool,
+                  sign: float, margin: float) -> tuple[float, float]:
+        """沿墙面法线把反弹点推到碰撞带外 margin+eps。
+
+        按新方向推离在掠射角下法向分量很小，会留在墙的碰撞带内导致同一面墙反复弹；
+        以切向交点 + 法线固定距离退让，才能保证一次反弹后真正离开该墙。
+        """
+        d = margin + 0.8
+        if horizontal:
+            return (hx, center + sign * d)
+        return (center + sign * d, hy)
 
     @staticmethod
     def rect_rect_collision(cx1, cy1, ang1, w1, h1,
@@ -381,16 +387,27 @@ class Arena:
 
     def shell_hit_wall(self, x: float, y: float, angle: float,
                        step: float) -> tuple[float, float, float, int] | None:
-        """检测子弹从 (x,y) 前进 step 是否撞墙，返回 (安全位置x,y, 反弹角, 墙id)。"""
-        nx = x + math.cos(angle) * step
-        ny = y + math.sin(angle) * step
+        """检测子弹从 (x,y) 前进 step 是否撞墙，返回 (安全位置x,y, 反弹角, 墙id)。
+
+        在所有候选碰撞面中取最早交点 t，再沿墙面法线退到碰撞带外；
+        掠射角或墙角边缘反弹一次后立即离开该墙，不会在同一面墙上反复弹射。
+        """
+        dx, dy = math.cos(angle) * step, math.sin(angle) * step
+        nx, ny = x + dx, y + dy
         margin = WALL_W / 2 + SHELL_R
+        eps = 0.8
+        step2 = dx * dx + dy * dy
+        if step2 < 1e-12:
+            return None
         if nx < margin or nx > ARENA_W - margin:
             new_angle = self._flip_x(angle)
-            return (*self._push_off(nx, ny, new_angle, margin), new_angle, BORDER_ID)
+            px = margin + eps if nx < margin else ARENA_W - margin - eps
+            py = min(max(ny, margin + eps), ARENA_H - margin - eps)
+            return (px, py, new_angle, BORDER_ID)
         if ny < margin or ny > ARENA_H - margin:
             new_angle = self._flip_y(angle)
-            return (*self._push_off(nx, ny, new_angle, margin), new_angle, BORDER_ID)
+            py = margin + eps if ny < margin else ARENA_H - margin - eps
+            return (nx, py, new_angle, BORDER_ID)
         # 只检查起点与终点所在格的边界墙（步长较大时退回全量扫描）
         if step > CELL / 2:
             segs = self.segments
@@ -400,23 +417,38 @@ class Arena:
                 for seg in self._cell_segments.get(cell, []):
                     if seg not in segs:
                         segs.append(seg)
+        # best = (t, hit_x, hit_y, wall_center, sid, horizontal, normal_sign, new_angle)
+        best: tuple[float, float, float, float, int, bool, float, float] | None = None
         for seg in segs:
             if seg.horizontal:
+                y0 = seg.y1
                 new_angle = self._flip_y(angle)
-                lines = [(seg.x1, seg.y1 - margin, seg.x2, seg.y1 - margin, new_angle),
-                         (seg.x1, seg.y1 + margin, seg.x2, seg.y1 + margin, new_angle),
-                         (seg.x1, seg.y1, seg.x2, seg.y1, new_angle)]
+                lines = [(y0 - margin, -1.0), (y0 + margin, 1.0),
+                         (y0, -1.0 if dy > 0 else 1.0)]
+                for ly, sign in lines:
+                    hit = self._seg_intersection((x, y), (nx, ny),
+                                                 (seg.x1, ly), (seg.x2, ly))
+                    if hit:
+                        t = ((hit[0] - x) * dx + (hit[1] - y) * dy) / step2
+                        if 1e-4 < t <= 1.0 and (best is None or t < best[0]):
+                            best = (t, hit[0], hit[1], y0, seg.sid, True, sign, new_angle)
             else:
+                x0 = seg.x1
                 new_angle = self._flip_x(angle)
-                lines = [(seg.x1 - margin, seg.y1, seg.x1 - margin, seg.y2, new_angle),
-                         (seg.x1 + margin, seg.y1, seg.x1 + margin, seg.y2, new_angle),
-                         (seg.x1, seg.y1, seg.x1, seg.y2, new_angle)]
-            for lx1, ly1, lx2, ly2, na in lines:
-                hit = self._seg_intersection((x, y), (nx, ny),
-                                             (lx1, ly1), (lx2, ly2))
-                if hit:
-                    return (*self._push_off(hit[0], hit[1], na, margin), na, seg.sid)
-        return None
+                lines = [(x0 - margin, -1.0), (x0 + margin, 1.0),
+                         (x0, -1.0 if dx > 0 else 1.0)]
+                for lx, sign in lines:
+                    hit = self._seg_intersection((x, y), (nx, ny),
+                                                 (lx, seg.y1), (lx, seg.y2))
+                    if hit:
+                        t = ((hit[0] - x) * dx + (hit[1] - y) * dy) / step2
+                        if 1e-4 < t <= 1.0 and (best is None or t < best[0]):
+                            best = (t, hit[0], hit[1], x0, seg.sid, False, sign, new_angle)
+        if best is None:
+            return None
+        _, hx, hy, center, sid, horizontal, sign, new_angle = best
+        px, py = self._push_off(hx, hy, center, horizontal, sign, margin)
+        return (px, py, new_angle, sid)
 
     @staticmethod
     def circle_hits_tank(cx: float, cy: float, angle: float,

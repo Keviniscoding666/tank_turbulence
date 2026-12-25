@@ -114,7 +114,7 @@ class PygameView:
         self.cmd_history: list[str] = []
         self.cmd_hist_idx = 0
         self.output: list[str] = [
-            "欢迎！在开始页选择单人模式（vs AI）或双人模式（P1 鼠标 / P2 WASD+J）；F1 查看帮助。",
+            "欢迎！在开始页选择单人模式（vs AI）或双人模式（P1 鼠标 / P2 A/D 转向 + W/S 进退 + J）；F1 查看帮助。",
         ]
         self.mouse_logical = (MAP_W // 2, HUD_H + MAP_H // 2)
         self._last_nav = -10.0
@@ -154,7 +154,7 @@ class PygameView:
         if self.auto_demo and not self.app.world.tanks:
             self._start_game("single")
         elif self.in_menu:
-            self.output.append("请选择游戏模式：单人模式（人机对战）或双人模式（P1 鼠标 / P2 WASD+J）")
+            self.output.append("请选择游戏模式：单人模式（人机对战）或双人模式（P1 鼠标 / P2 A/D 转向 + W/S 进退 + J）")
 
     # ---- 窗口与缩放 ----
     def _init_window(self) -> None:
@@ -187,6 +187,7 @@ class PygameView:
         else:
             self.display = pygame.display.set_mode(self.windowed_size, pygame.RESIZABLE)
         self._recompute_viewport()
+        self._set_topmost()
 
     def _on_resize(self, event) -> None:
         if self.fullscreen:
@@ -195,6 +196,7 @@ class PygameView:
         self.windowed_size = (max(640, event.w), max(420, event.h))
         self.display = pygame.display.set_mode(self.windowed_size, pygame.RESIZABLE)
         self._recompute_viewport()
+        self._set_topmost()
 
     def _to_logical(self, pos) -> tuple[float, float]:
         return ((pos[0] - self.offx) / self.scale,
@@ -299,6 +301,7 @@ class PygameView:
         self._ctypes = None
         self._wintypes = None
         self._last_poll_pos: Optional[tuple[int, int]] = None
+        self._left_down_prev = False
         if sys.platform != "win32":
             return
         try:
@@ -314,19 +317,55 @@ class PygameView:
             user32.GetCursorPos.restype = wintypes.BOOL
             user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
             user32.ScreenToClient.restype = wintypes.BOOL
+            user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+            user32.GetAsyncKeyState.restype = ctypes.c_short
+            user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND,
+                                            ctypes.c_int, ctypes.c_int,
+                                            ctypes.c_int, ctypes.c_int,
+                                            wintypes.UINT]
+            user32.SetWindowPos.restype = wintypes.BOOL
             self._ctypes, self._wintypes = ctypes, wintypes
             self._user32, self._hwnd = user32, hwnd
             self._last_poll_pos = self._read_global_mouse()
+            self._set_topmost()
         except Exception:
             self._hwnd = None
 
-    def _read_global_mouse(self) -> Optional[tuple[int, int]]:
+    def _set_topmost(self) -> None:
+        """Win32 SetWindowPos(HWND_TOPMOST)：窗口保持置顶；全屏/缩放后重设。"""
+        if sys.platform != "win32" or self._user32 is None:
+            return
+        try:
+            info = pygame.display.get_wm_info() or {}
+            hwnd = info.get("window")
+            if not hwnd:
+                return
+            self._hwnd = int(hwnd)
+            hwnd_topmost = self._ctypes.c_void_p(-1)
+            swp_nomove, swp_nosize, swp_showwindow = 0x0002, 0x0001, 0x0040
+            self._user32.SetWindowPos(
+                self._wintypes.HWND(self._hwnd), hwnd_topmost,
+                0, 0, 0, 0, swp_nomove | swp_nosize | swp_showwindow)
+        except Exception:
+            pass
+
+    def _left_button_down(self) -> bool:
+        """全局左键状态：窗口外按下时 SDL 收不到 MOUSEBUTTONDOWN，用 Win32 轮询。"""
+        if self._hwnd and self._user32 is not None:
+            try:
+                return bool(self._user32.GetAsyncKeyState(0x0001) & 0x8000)
+            except Exception:
+                pass
+        return bool(pygame.mouse.get_pressed(num_buttons=3)[0])
+
+    def _read_global_mouse(self, force: bool = False) -> Optional[tuple[int, int]]:
         if not self._hwnd or self._user32 is None:
             return None
         try:
-            fg = self._user32.GetForegroundWindow()
-            if not fg or int(fg) != int(self._hwnd):
-                return None
+            if not force:
+                fg = self._user32.GetForegroundWindow()
+                if not fg or int(fg) != int(self._hwnd):
+                    return None
             pt = self._wintypes.POINT()
             if not self._user32.GetCursorPos(self._ctypes.byref(pt)):
                 return None
@@ -338,15 +377,16 @@ class PygameView:
             return None
 
     def _poll_global_mouse(self) -> None:
-        """每帧读取系统全局光标位置：鼠标移出窗口时 SDL 往往不再发 MOUSEMOTION，
-        这里用 Win32 GetCursorPos + ScreenToClient 继续把窗口外坐标送入寻路。"""
-        if not self._hwnd:
-            return
-        pos = self._read_global_mouse()
-        if pos is None or pos == self._last_poll_pos:
-            return
-        self._last_poll_pos = pos
-        self._process_mouse_position(pos)
+        """每帧读取系统全局光标与左键：窗口外移动/点击也继续驱动瞄准、寻路与开火。"""
+        down = self._left_button_down()
+        pos = self._read_global_mouse(force=down) if self._hwnd else None
+        if pos is not None:
+            if pos != self._last_poll_pos:
+                self._last_poll_pos = pos
+                self._process_mouse_position(pos)
+            if down and not self._left_down_prev:
+                self._handle_hold_fire()      # 窗口外按下瞬间也立刻开火一次
+        self._left_down_prev = down
 
     # ---- 输入处理 ----
     def handle(self) -> bool:
@@ -435,9 +475,9 @@ class PygameView:
         self._reset_fx()
         self.sfx.play("click", 0.35)
         if mode == "versus":
-            self._push_output("进入双人模式（无 AI）：P1 鼠标指向/左键开火 · P2 WASD 方向 + J 开火")
+            self._push_output("进入双人模式（无 AI）：P1 鼠标指向/左键开火 · P2 A/D 原地转向 + W/S 前进后退 + J 开火")
         else:
-            self._push_output("进入单人模式：鼠标指向=车头/炮口+A*寻路 · 左键开火（AI：行为树+安全开火）")
+            self._push_output("进入单人模式：鼠标指向=车头/炮口+A*寻路 · 左键开火（双 AI：行为树+安全开火，AI 之间互攻）")
         if self.auto_demo:
             self._push_output("自动演示开启（F5 关闭）")
 
@@ -489,9 +529,9 @@ class PygameView:
             uc.set_manual_input(tid, 0.0, 0.0, False)
             return
         keys = self.wasd_pressed
-        dx = float((pygame.K_d in keys) - (pygame.K_a in keys))
-        dy = float((pygame.K_s in keys) - (pygame.K_w in keys))
-        uc.set_manual_input(tid, dx, dy, pygame.K_j in keys)
+        turn = float((pygame.K_d in keys) - (pygame.K_a in keys))      # D 顺时针 / A 逆时针
+        throttle = float((pygame.K_w in keys) - (pygame.K_s in keys))  # W 前进 / S 后退
+        uc.set_manual_input(tid, turn, throttle, pygame.K_j in keys)
 
     def _first_enemy_ai(self) -> str:
         ais = [t for t in self.app.world.tanks.values() if not t.human]
@@ -838,7 +878,9 @@ class PygameView:
     def _on_died(self, e: DomainEvent) -> None:
         p = e.payload
         pos = p.get("pos") or (0, 0)
-        col = C["enemy"] if p.get("team") == "enemy" else C["player"]
+        team = p.get("team")
+        col = (C["player"] if team == "player"
+               else C["ally"] if team == "enemy2" else C["enemy"])
         self._burst(pos[0], pos[1], col, count=26, speed=240, life=0.55, size=4)
         self._burst(pos[0], pos[1], (255, 180, 80), count=10, speed=150,
                     life=0.4, size=3)
@@ -854,7 +896,7 @@ class PygameView:
         self.sfx.play("death", 0.42)
 
     def _on_round_started(self, e: DomainEvent) -> None:
-        """每次击毁后换新地图：清掉旧地图特效/搜索可视化，控制台提示新回合。"""
+        """每局结束后换新地图：清掉旧地图特效/搜索可视化，控制台提示新回合。"""
         self._reset_fx()
         p = e.payload
         self._push_output(f"> 第 {p.get('round')} 回合：新地图 #{p.get('seed')}"
@@ -867,7 +909,9 @@ class PygameView:
         pos = e.payload.get("pos")
         if pos and isinstance(pos[0], int):
             x, y = self.app.world.arena.cell_center(*pos)
-            team_col = C["player"] if e.payload.get("team") == "player" else C["enemy"]
+            t = e.payload.get("team")
+            team_col = (C["player"] if t == "player"
+                        else C["ally"] if t == "enemy2" else C["enemy"])
             self._ring(x, y, team_col, max_r=46, life=0.45)
 
     # ---- 每帧更新 ----
@@ -908,15 +952,22 @@ class PygameView:
     def _handle_hold_fire(self) -> None:
         if self._mouse_click_locked:
             # 开始页点选的左键还按着：等松开后再重新武装连发，避免进游戏立刻自动开炮
-            if not pygame.mouse.get_pressed(num_buttons=3)[0]:
+            if not self._left_button_down():
                 self._mouse_click_locked = False
             return
         if self.auto_demo or self.cmd_active:
             return
         lx, ly = self.mouse_logical
-        if not self._in_map(lx, ly):
+        # 窗口外点击：沿全局光标方向开火（坐标换算后由 fire_toward 取方向）
+        client_pos = self._read_global_mouse(force=True) if self._hwnd else None
+        if client_pos is None:
+            outside = False
+        else:
+            dw, dh = self.display.get_size()
+            outside = not (0 <= client_pos[0] < dw and 0 <= client_pos[1] < dh)
+        if not outside and not self._in_map(lx, ly):
             return
-        if not pygame.mouse.get_pressed(num_buttons=3)[0]:
+        if not self._left_button_down():
             return
         if self.time - self._last_shot_cmd < 0.05:
             return
@@ -1107,18 +1158,21 @@ class PygameView:
             tank = self.app.world.tanks.get(tid)
             if not tank or tank.alive:
                 continue
-            col = C["player"] if tank.team == "player" else C["enemy"]
+            col = (C["player"] if tank.team == "player"
+                   else C["ally"] if tank.team == "enemy2" else C["enemy"])
             pulse = 0.5 + 0.5 * math.sin(self.time * 6)
             pygame.draw.circle(ws, col, (int(dx), int(dy)), int(13 + 7 * pulse), 2)
-            label = ("换图" if self.app.world.round_resetting
-                     else "复活") + f" {tank.respawn_in:.1f}s"
+            label = (f"换图 {tank.respawn_in:.1f}s"
+                     if self.app.world.round_resetting else "已淘汰")
             self._text(label, 12, col, int(dx), int(dy) + 27,
                        bold=True, center=True, surf=ws)
 
     def _draw_bullets(self, ws) -> None:
         for b in self.app.world.bullets:
             px, py = int(b.pos[0]), int(b.pos[1])
-            col = C["bullet_player"] if b.owner_team == "player" else C["bullet_enemy"]
+            col = (C["bullet_player"] if b.owner_team == "player"
+                   else C["bullet_ally"] if b.owner_team == "enemy2"
+                   else C["bullet_enemy"])
             tx = int(px - b.direction[0] * 11)
             ty = int(py - b.direction[1] * 11)
             pygame.draw.line(ws, _lighten(col, 0.55), (tx, ty), (px, py), 3)
@@ -1130,6 +1184,8 @@ class PygameView:
     def _team_colors(self, tank) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
         if tank.team == "player":
             return C["player"], C["player_dark"]
+        if tank.team == "enemy2":
+            return C["ally"], C["ally_dark"]
         return C["enemy"], C["enemy_dark"]
 
     def _draw_tanks(self, ws) -> None:
@@ -1164,7 +1220,9 @@ class PygameView:
             if self.app.use_cases.mode == "versus":
                 label = "P1" if t.team == "player" else "P2"
             else:
-                label = "YOU" if t.human else "AI"
+                label = ("YOU" if t.human else
+                         "AI1" if t.team == "enemy" else
+                         "AI2" if t.team == "enemy2" else "AI")
             self._text(label, 11, col, cx, cy - 40, bold=True, center=True, surf=ws)
             # 弹药指示：5 个小点（剩余炮弹数）
             for i in range(MAX_SHELLS):
@@ -1205,12 +1263,13 @@ class PygameView:
         versus = self.app.use_cases.mode == "versus"
         p_score = w.scores.get("player", 0)
         e_score = w.scores.get("enemy", 0)
+        e2_score = w.scores.get("enemy2", 0)
         pill_p = pygame.Rect(258, 13, 166, 42)
         pill_e = pygame.Rect(454, 13, 150, 42)
         pygame.draw.rect(self.screen, C["player_soft"], pill_p, border_radius=12)
         pygame.draw.rect(self.screen, C["player"], pill_p, 1, border_radius=12)
         p_lab = f"玩家1 {p_score} 胜" if versus else f"玩家 {p_score} 胜"
-        e_lab = f"{e_score} 胜 玩家2" if versus else f"{e_score} 胜 AI"
+        e_lab = f"{e_score} 胜 玩家2" if versus else f"{e_score} 胜 AI1"
         self._text(p_lab, 19, C["player"], pill_p.centerx,
                    pill_p.centery - 1, bold=True, center=True)
         self._text(":", 24, C["dim"], 438, 17, bold=True, center=True)
@@ -1218,6 +1277,12 @@ class PygameView:
         pygame.draw.rect(self.screen, C["enemy"], pill_e, 1, border_radius=12)
         self._text(e_lab, 19, C["enemy"], pill_e.centerx,
                    pill_e.centery - 1, bold=True, center=True)
+        if not versus:
+            pill_a2 = pygame.Rect(712, 13, 122, 42)
+            pygame.draw.rect(self.screen, C["ally_soft"], pill_a2, border_radius=12)
+            pygame.draw.rect(self.screen, C["ally"], pill_a2, 1, border_radius=12)
+            self._text(f"{e2_score} 胜 AI2", 17, C["ally"], pill_a2.centerx,
+                       pill_a2.centery - 1, bold=True, center=True)
 
         # 玩家弹药指示
         me = next((t for t in w.tanks.values() if t.human), None)
@@ -1237,13 +1302,13 @@ class PygameView:
         self._text("双人模式" if versus else "单人模式", 13, C["ink"],
                    m_rect.centerx, m_rect.centery - 1, bold=True, center=True)
         if versus:
-            self._text("无 AI · P2 WASD + J", 13, C["dim"], m_rect.right + 12, 18, bold=True)
-            line2 = (f"一击必杀 · 反弹可自伤 · 回合 #{w.round_no} · 地图 #{w.seed}")
+            self._text("无 AI · P2 A/D 转向 W/S 进退 J 开火", 13, C["dim"], m_rect.right + 12, 18, bold=True)
+            line2 = (f"一击必杀淘汰 · 反弹可自伤 · 回合 #{w.round_no} · 地图 #{w.seed}")
         else:
             diff = self.app.use_cases.difficulty
             diff_col = C["accent"] if diff > 1.02 else (C["good"] if diff < 0.98 else C["dim"])
             self._text(f"AI 强度 ×{diff:.2f}", 14, diff_col, m_rect.right + 12, 16, bold=True)
-            line2 = (f"一击必杀 · 反弹可自伤 · 无限对局 · "
+            line2 = (f"一击必杀淘汰 · 反弹可自伤 · 无限对局 · "
                      f"回合 #{w.round_no} · 地图 #{w.seed}")
         self._text(line2, 12, C["dim"], 846, 43)
         if self.auto_demo:
@@ -1253,7 +1318,7 @@ class PygameView:
                        badge.centery - 1, bold=True, center=True)
 
         if versus:
-            hint = ("P1 鼠标指向/左键开火  P2 WASD 方向 + J 开火  Esc=暂停  F1=帮助  "
+            hint = ("P1 鼠标指向/左键开火  P2 A/D 原地转向 W/S 前进后退 J 开火  Esc=暂停  F1=帮助  "
                     "B=背包DP  T=Top-K  R=回放  F3=AI路径")
         else:
             hint = ("鼠标指向=车头/炮口朝向+A*寻路  左键=开火  1/2/3=切换算法  P=三算法对比  B=背包DP  "
@@ -1349,14 +1414,14 @@ class PygameView:
             self._text("双人模式 · 无 AI", 15, C["ink"], sx + 24, sy + 202, bold=True)
             self._text("P1（蓝 · 鼠标）：指针=车头/炮口 + 左键开火", 12, C["dim"],
                        sx + 24, sy + 232)
-            self._text("P2（红 · 键盘）：WASD 方向 + J 发射子弹", 12, C["dim"],
+            self._text("P2（红 · 键盘）：A/D 原地转向 · W/S 前进后退 · J 发射", 12, C["dim"],
                        sx + 24, sy + 252)
-            self._text("同屏实时对战 · 每次击毁换新地图", 12, C["dim"],
+            self._text("同屏实时对战 · 最后存活者胜出", 12, C["dim"],
                        sx + 24, sy + 272)
             self._text("Esc / 空格暂停 · Backspace 返回开始页", 12, C["dim"],
                        sx + 24, sy + 292)
         else:
-            self._text("AI 行为树 · Agent Smith", 15, C["ink"], sx + 24, sy + 202, bold=True)
+            self._text("AI 行为树 · 双 AI 混战", 15, C["ink"], sx + 24, sy + 202, bold=True)
             agents = [t for t in self.app.world.tanks.values() if not t.human]
             agents.sort(key=lambda t: t.id)
             if not agents:
@@ -1370,8 +1435,9 @@ class PygameView:
                 rep = uc.last_agent_report.get(tank.id, {})
                 intent = rep.get("intent", "")
                 if not tank.alive:
-                    self._text(f"复活中 {tank.respawn_in:.1f}s", 12, C["dim"],
-                               sx + 38, row_y + 16)
+                    txt = (f"换图 {tank.respawn_in:.1f}s"
+                           if self.app.world.round_resetting else "已淘汰")
+                    self._text(txt, 12, C["dim"], sx + 38, row_y + 16)
                 else:
                     cd = "就绪" if tank.fire_cd <= 0 else f"{tank.fire_cd:.1f}s"
                     self._text(f"弹药 {tank.ammo}/{MAX_SHELLS} · 开火冷却 {cd}",
@@ -1519,8 +1585,8 @@ class PygameView:
                 "鼠标移出窗口也继续生效（外层坐标夹回场地边缘）",
                 "左键 / 按住：沿车头方向开火；子弹镜面反弹、一击必杀；炮口有碰撞体积",
                 "注意：刚出膛的子弹不伤自己，反弹回来的炮弹会打死自己",
-                "双人模式：P1 鼠标同上；P2 WASD 控制方向 + J 发射子弹（无 AI）",
-                "单人模式 AI：弹道模拟确认命中且不自伤才开火；会躲避来袭炮弹",
+                "双人模式：P1 鼠标同上；P2 A/D 原地转向，W 前进 S 后退，J 开火（无 AI）",
+                "单人模式双 AI：安全开火 + 躲弹，AI 之间也会互相攻击",
                 "I 行为树 · P 三算法对比 · B 背包 DP · T Top-K · R 回放",
                 "F3 AI 路径调试图层 · F5 单人自动演示（录制备份视频用）",
                 "M 静音 · F11 全屏 · 空格 / Esc 暂停（暂停时 Q 退出 / Backspace 开始页）",
@@ -1537,7 +1603,7 @@ class PygameView:
                 "M2 检索：哈希 O(1) / 自实现三路快排 / 二分 / Top-K 双方案",
                 "M5 指令：Trie 前缀补全 + 贪心优先级调度（多命令 ; 分隔）",
                 "M1 事件流：动态数组 / 撤销栈 / FIFO 队列 / 3 秒滑动窗口伤害",
-                "无限对局：每次击毁计 1 胜场并换新地图，直到主动退出（HUD 显示回合/地图）",
+                "无限对局：只剩最后 1 辆坦克时计 1 胜场并换新地图，直到主动退出",
                 "参考 TankTrouble：白底黑线迷宫 + 连续坐标反弹子弹 + 自弹风险",
             ]),
         ]
@@ -1582,14 +1648,14 @@ class PygameView:
             "single": ("单人模式", "1 PLAYER · 人机对战", C["player"], C["player_soft"], [
                 "P1（鼠标）：指针=车头/炮口朝向 + A* 绕墙寻路",
                 "左键 / 按住：沿车头（指针）方向开火",
-                "AI 对手：行为树 + 安全开火 + 躲弹",
-                "每次击毁换新随机地图，胜场无限累计",
+                "两名 AI 对手：行为树 + 安全开火 + 躲弹，AI 之间互攻",
+                "最后存活者胜出并换新地图，胜场无限累计",
             ], "按 1 或点击开始"),
             "versus": ("双人模式", "2 PLAYERS · 本地同屏对战", C["enemy"], C["enemy_soft"], [
                 "P1（鼠标）：与单人相同，左键开火",
-                "P2（键盘）：WASD 控制方向 · J 发射子弹",
+                "P2（键盘）：A 逆时针 / D 顺时针原地转向 · W 前进 / S 后退 · J 发射",
                 "无 AI：两名玩家同图实时对战",
-                "每次击毁换新随机地图，胜场无限累计",
+                "最后存活者胜出并换新地图，胜场无限累计",
             ], "按 2 或点击开始"),
         }
         for key, rect in self.menu_rects.items():
@@ -1616,7 +1682,7 @@ class PygameView:
                        btn.centerx, btn.centery - 1, bold=True, center=True)
         self._text("←/→ 切换 · Enter 确认 · 1 单人模式 · 2 双人模式 · Esc / Q 退出",
                    14, C["dim"], WIN_W // 2, 692, center=True)
-        self._text("P1 鼠标指向移动 / 左键开火 · P2 WASD 方向 + J 开火 · 一击必杀 · 每次击毁换新地图",
+        self._text("P1 鼠标指向移动 / 左键开火 · P2 A/D 转向 W/S 进退 J 开火 · 一击必杀淘汰 · 最后存活者胜出",
                    13, C["muted"], WIN_W // 2, 728, center=True)
         self._text("坦克动荡 · 算法设计及应用期末路演 · 支持窗口缩放与 F11 全屏",
                    12, C["muted"], WIN_W // 2, 820, center=True)

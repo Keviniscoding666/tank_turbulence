@@ -32,6 +32,8 @@ class AIController:
             return intent, None
         goal = self._goal_for(intent, bb)
         if goal is None:
+            # 目标已被淘汰/无有效目标：清掉旧路径，避免沿过期路径走完就停住
+            self.last_path.pop(tank_id, None)
             return intent, None
         # 精细坐标寻路：AI 目标也转成像素点，与玩家共用同一套精细图 A*
         if (len(goal) == 2 and isinstance(goal[0], int) and isinstance(goal[1], int)

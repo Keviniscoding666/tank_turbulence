@@ -14,7 +14,7 @@ TERRAIN_NAME = {FLOOR: ".", WALL: "#", MUD: "~", RUBBLE: "+"}
 # ---- 对局规则常量（参考 TankTrouble：一击必杀 + 镜面反弹 + 自弹可自伤）----
 MAX_SHELLS = 5              # 同时在场炮弹上限（炮弹消失后返还）
 FIRE_COOLDOWN = 0.35        # 开火冷却（秒）
-RESPAWN_DELAY = 1.0         # 击毁后复活时间（秒）
+RESPAWN_DELAY = 1.0         # 本局结束到换图重开的过渡时间（秒）
 # 无限对局：不设获胜分数上限，胜场（击毁数）持续累计，直到玩家主动退出
 BAG_CAPACITY = 6            # 0-1 背包 DP 容量（仅用于 M3 补给清单优化演示）
 LETHAL_DAMAGE = 100         # 一击必杀在事件流中的伤害权重（M1 滑动窗口）
@@ -38,7 +38,7 @@ class Tank:
     score: int = 0
     human: bool = False             # True = 玩家操控；False = AI 控制器驱动
     fire_cd: float = 0.0            # 开火冷却计时
-    respawn_in: float = 0.0         # >0 表示等待复活
+    respawn_in: float = 0.0         # >0 表示本局结束后换图重开的倒计时
 
     def as_dict(self) -> dict[str, Any]:
         return {"id": self.id, "team": self.team, "pos": self.pos,

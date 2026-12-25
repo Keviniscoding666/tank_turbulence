@@ -290,8 +290,10 @@ class E2ETests(unittest.TestCase):
         a = make_app(seed=2026, ai_enabled=True)
         uc, world, bus = a["uc"], a["world"], a["bus"]
         uc.start_match()
-        self.assertEqual(len(world.tanks), 2)
+        self.assertEqual(len(world.tanks), 3)              # 1 玩家 + 2 AI
         self.assertEqual(sum(1 for t in world.tanks.values() if t.human), 1)
+        self.assertEqual({t.team for t in world.tanks.values() if not t.human},
+                         {"enemy", "enemy2"})              # 两名 AI 独立队伍，可互攻
 
         # 25 秒仿真（玩家静止）：AI 应开火并命中，但绝不能自弹自伤
         uc.tick_seconds(25.0)
@@ -303,16 +305,20 @@ class E2ETests(unittest.TestCase):
         # 动态难度：玩家领先 → AI 强度上升并发布事件
         world.scores["player"] = 3
         world.scores["enemy"] = 0
+        world.scores["enemy2"] = 0
         for _ in range(30):
             uc.tick(1 / 60)
         self.assertGreater(uc.difficulty, 1.05)
         self.assertIn(Ev.DIFFICULTY_CHANGED, bus.types())
 
-        # 无限对局：胜场超过 5 仍继续累计、每回合换图、永不终局冻结
-        world.scores = {"player": 4, "enemy": 0}
+        # 无限对局：淘汰到只剩最后 1 辆才换图，胜场超过 5 仍继续累计、永不终局冻结
+        world.scores = {"player": 4, "enemy": 0, "enemy2": 0}
         player = next(t for t in world.tanks.values() if t.human)
-        enemy = next(t for t in world.tanks.values() if not t.human)
-        world.apply_hit(enemy, source_id=player.id)        # 第 5 胜
+        enemies = [t for t in world.tanks.values() if not t.human]
+        world.apply_hit(enemies[0], source_id=player.id)   # 淘汰第一名 AI：本局继续
+        self.assertFalse(world.round_resetting)
+        self.assertEqual(world.scores["player"], 4)
+        world.apply_hit(enemies[1], source_id=player.id)   # 只剩玩家 → 第 5 胜
         self.assertTrue(world.round_resetting)
         self.assertEqual(world.scores["player"], 5)
         seed5 = world.seed
@@ -320,7 +326,8 @@ class E2ETests(unittest.TestCase):
         self.assertNotEqual(world.seed, seed5)             # 换新地图进入下一回合
         self.assertTrue(all(t.alive for t in world.tanks.values()))
         self.assertEqual(world.scores["player"], 5)        # 比分保留
-        world.apply_hit(enemy, source_id=player.id)        # 第 6 胜继续计数
+        for e in enemies:
+            world.apply_hit(e, source_id=player.id)        # 第 6 胜继续计数
         self.assertEqual(world.scores["player"], 6)
         seed6 = world.seed
         uc.tick_seconds(1.2)
@@ -328,15 +335,15 @@ class E2ETests(unittest.TestCase):
         self.assertEqual(world.scores["player"], 6)
         self.assertTrue(all(t.alive and t.ammo == 5 for t in world.tanks.values()))
 
-        # reset 命令：胜场/回合清零并重新开新地图，两辆坦克满状态
+        # reset 命令：胜场/回合清零并重新开新地图，三辆坦克满状态
         uc.execute("reset")
         self.assertEqual(world.scores, {"player": 0, "enemy": 0})
         self.assertEqual(world.round_no, 1)
-        self.assertEqual(len(world.tanks), 2)
+        self.assertEqual(len(world.tanks), 3)
         self.assertTrue(all(t.alive and t.ammo == 5 for t in world.tanks.values()))
 
-    # E2E-6：双人模式（P1 鼠标 / P2 WASD+J，无 AI）
-    def test_e2e_06_versus_mode_mouse_and_wasd_no_ai(self):
+    # E2E-6：双人模式（P1 鼠标 / P2 A/D 原地转向 + W/S 进退 + J，无 AI）
+    def test_e2e_06_versus_mode_mouse_and_tank_controls_no_ai(self):
         a = make_app(seed=2026, ai_enabled=True)
         uc, world = a["uc"], a["world"]
         uc.start_match(mode="versus")
@@ -355,24 +362,43 @@ class E2ETests(unittest.TestCase):
         self.assertEqual((p2.x, p2.y), pos0)
         self.assertEqual(world.stats["shots"]["enemy"], shots0)
 
-        # P2：WASD 方向 → 车头/炮口转向并沿输入方向移动
-        dx = dy = 0.0
-        for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            nb = (p2.pos[0] + ox, p2.pos[1] + oy)
+        # P2：D 顺时针 / A 逆时针原地旋转（车头/炮口同向，位置不变）
+        h0 = p2.heading
+        uc.set_manual_input(p2.id, 1.0, 0.0, False)
+        uc.tick_seconds(0.2)
+        self.assertGreater(p2.heading, h0)
+        self.assertAlmostEqual(p2.angle, p2.heading, places=9)
+        self.assertEqual((p2.x, p2.y), pos0)
+        h1 = p2.heading
+        uc.set_manual_input(p2.id, -1.0, 0.0, False)
+        uc.tick_seconds(0.2)
+        self.assertLess(p2.heading, h1)
+        self.assertAlmostEqual(p2.angle, p2.heading, places=9)
+
+        # P2：W 沿车头前进、S 沿车头反方向后退（车头朝向不变）
+        ox, oy = 0.0, 0.0
+        for nx, ny in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nb = (p2.pos[0] + nx, p2.pos[1] + ny)
             if (0 <= nb[0] < world.map.width and 0 <= nb[1] < world.map.height
                     and world.arena.passable(p2.pos, nb)):
-                dx, dy = float(ox), float(oy)
+                ox, oy = float(nx), float(ny)
                 break
-        self.assertTrue(dx or dy)
-        uc.set_manual_input(p2.id, dx, dy, False)
-        uc.tick_seconds(0.3)
-        self.assertGreater(math.hypot(p2.x - pos0[0], p2.y - pos0[1]), 1.0)
-        desired = math.atan2(dy, dx)
-        diff = (desired - p2.heading + math.pi) % (2 * math.pi) - math.pi
-        self.assertLess(abs(diff), 0.05)
-        self.assertAlmostEqual(p2.angle, p2.heading, places=6)
+        self.assertTrue(ox or oy)
+        desired = math.atan2(oy, ox)
+        p2.heading = p2.angle = p2.move_heading = desired
+        x0, y0 = p2.x, p2.y
+        uc.set_manual_input(p2.id, 0.0, 1.0, False)
+        uc.tick_seconds(0.2)
+        self.assertGreater((p2.x - x0) * ox + (p2.y - y0) * oy, 1.0)
+        self.assertAlmostEqual(p2.heading, desired, places=6)
+        x1, y1 = p2.x, p2.y
+        uc.set_manual_input(p2.id, 0.0, -1.0, False)
+        uc.tick_seconds(0.2)
+        self.assertLess((p2.x - x1) * ox + (p2.y - y1) * oy, -1.0)
+        self.assertAlmostEqual(p2.heading, desired, places=6)
+
         # P2：J 沿车头方向开火
-        uc.set_manual_input(p2.id, dx, dy, True)
+        uc.set_manual_input(p2.id, 0.0, 0.0, True)
         uc.tick_seconds(0.1)
         self.assertEqual(world.stats["shots"]["enemy"], shots0 + 1)
         self.assertTrue(any(b.owner_id == p2.id for b in world.bullets))

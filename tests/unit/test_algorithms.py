@@ -324,7 +324,7 @@ class DomainCombatTests(unittest.TestCase):
         a = world.add_tank("player", (lx, ly), human=True)
         a.heading = a.angle = a.move_heading = 0.0   # 正对右墙
         for _ in range(30):
-            world.drive_manual(a.id, 1.0, 0.0, 0.1, speed=85.0)
+            world.drive_manual(a.id, 0.0, 1.0, 0.1, speed=85.0)
             self.assertTrue(arena.tank_fits(a.x, a.y, a.heading))
         self.assertGreaterEqual(wx - a.x, 27.0)       # 炮口抵墙停下，不穿墙
         self.assertLess(wx - a.x, 42.0)               # 确实开到墙前
@@ -339,22 +339,36 @@ class DomainCombatTests(unittest.TestCase):
         self.assertGreater(a.heading, 0.8)            # 不能完全转向墙面
         self.assertLess(a.heading, math.pi)
 
-    def test_drive_manual_wasd_moves_faces_direction_and_fire_along_heading(self):
+    def test_drive_manual_tank_controls_turn_and_forward_backward(self):
         world = World(seed=2026, bus=InMemoryEventBus(), clock=FakeClock())
         p_pos, _ = self._open_pair(world)
         a = world.add_tank("player", p_pos, human=True)
-        a.heading = 1.0
-        a.angle = 1.0
+        a.heading = a.angle = a.move_heading = 0.0
         x0, y0 = a.x, a.y
+        # D 顺时针原地旋转：车头/炮口同向，位置不变
         self.assertTrue(world.drive_manual(a.id, 1.0, 0.0, 0.2, speed=50))
-        self.assertAlmostEqual(a.heading, 0.0, places=5)
+        self.assertGreater(a.heading, 0.0)
         self.assertAlmostEqual(a.angle, a.heading, places=9)
-        self.assertGreater(a.x, x0 + 5.0)
-        self.assertAlmostEqual(a.y, y0, places=5)
-        # 零输入原地不动
+        self.assertEqual((a.x, a.y), (x0, y0))
+        # A 逆时针原地旋转
+        h1 = a.heading
+        self.assertTrue(world.drive_manual(a.id, -1.0, 0.0, 0.2, speed=50))
+        self.assertLess(a.heading, h1)
+        self.assertAlmostEqual(a.angle, a.heading, places=9)
+        # W 沿车头前进、S 沿车头反方向后退，车头朝向保持不变
+        a.heading = a.angle = a.move_heading = 0.0
         x1, y1 = a.x, a.y
+        self.assertTrue(world.drive_manual(a.id, 0.0, 1.0, 0.2, speed=50))
+        self.assertGreater(a.x, x1 + 5.0)
+        self.assertAlmostEqual(a.heading, 0.0, places=9)
+        x2, y2 = a.x, a.y
+        self.assertTrue(world.drive_manual(a.id, 0.0, -1.0, 0.2, speed=50))
+        self.assertLess(a.x, x2 - 5.0)
+        self.assertAlmostEqual(a.heading, 0.0, places=9)
+        # 零输入原地不动
+        x3, y3, h3 = a.x, a.y, a.heading
         self.assertFalse(world.drive_manual(a.id, 0.0, 0.0, 0.2))
-        self.assertEqual((a.x, a.y), (x1, y1))
+        self.assertEqual((a.x, a.y, a.heading), (x3, y3, h3))
         # J 沿车头/炮口方向开火
         self.assertTrue(world.fire_along(a.id, a.heading))
         self.assertAlmostEqual(world.bullets[-1].angle(), a.heading, places=5)

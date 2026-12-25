@@ -1,7 +1,7 @@
 """应用用例：把命令翻译成领域服务调用，并驱动对局 tick（AI / 难度 / 输入）。
 
 不实现任何算法本身：算法全部位于 domain/algorithms，事件通信走 EventBus。
-对局规则：1v1、一击必杀、子弹镜面反弹且可反弹自伤、AI 仅在弹道安全命中时开火。
+对局规则：单人=1 玩家 vs 2 AI（AI 之间可互相攻击），双人=2 玩家；一击必杀并淘汰出本局，只剩最后 1 辆存活坦克才结束本局并换图；子弹镜面反弹且可反弹自伤，AI 仅在弹道安全命中时开火。
 """
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ class UseCases:
         self.player_path: dict[str, object] = {}
         self.aim_points: dict[str, tuple[float, float]] = {}   # 鼠标指针世界坐标（车头/炮口朝向目标）
         self.new_map_each_match = True   # 每局重开自动随机生成新地图（测试可关掉保持确定性）
-        self.mode = "single"             # "single"=单人鼠标 vs AI；"versus"=双人：P1 鼠标 / P2 WASD+J，无 AI
+        self.mode = "single"             # "single"=单人鼠标 vs 2 AI（AI 互攻）；"versus"=双人：P1 鼠标 / P2 A/D 转向 + W/S 前进后退 + J，无 AI
         self.wasd_tank_id: str | None = None
         self.manual_inputs: dict[str, tuple[float, float, bool]] = {}
         self.difficulty = 1.0
@@ -68,8 +68,8 @@ class UseCases:
                     mode: str | None = None) -> None:
         """开始新一局；默认重开时随机生成新地图（首局沿用 World 初始随机 seed）。
 
-        mode="single"：单人模式（P1 鼠标 vs AI）；mode="versus"：双人模式
-        （P1 鼠标 / P2 WASD 方向 + J 开火，无 AI）。不传 mode 则沿用当前模式。
+        mode="single"：单人模式（P1 鼠标 vs 2 个 AI，AI 之间也可互相攻击）；
+        mode="versus"：双人模式（P1 鼠标 / P2 A、D 原地转向 + W、S 前进后退 + J 开火，无 AI）。不传 mode 则沿用当前模式。
         """
         if mode in ("single", "versus"):
             self.mode = mode
@@ -96,10 +96,19 @@ class UseCases:
         enemy = self.world.add_tank(
             "enemy", pos=self.world.pick_spawn_tile(away_from=[player.pos], min_dist=4),
             human=versus)
+        spawned = [player, enemy]
         if not versus:
             enemy.fire_cd = 1.0         # 单人模式开局给玩家一点反应时间
+            # 第二名 AI 使用独立队伍：三辆坦克互为敌人，AI 既打玩家也互相攻击
+            enemy2 = self.world.add_tank(
+                "enemy2",
+                pos=self.world.pick_spawn_tile(
+                    away_from=[player.pos, enemy.pos], min_dist=4),
+                human=False)
+            enemy2.fire_cd = 1.0
+            spawned.append(enemy2)
         self.wasd_tank_id = enemy.id if versus else None
-        for tank in (player, enemy):
+        for tank in spawned:
             self.retrieval.index([tank])
         self._update_difficulty(0.0, force=True)
 
@@ -112,7 +121,7 @@ class UseCases:
             remaining -= dt
 
     def tick(self, dt: float) -> None:
-        """主循环每帧调用：玩家寻路驾驶 → AI 决策/驾驶/开火 → 子弹与复活。"""
+        """主循环每帧调用：玩家寻路驾驶 → AI 决策/驾驶/开火 → 子弹与淘汰/换图。"""
         dt = min(max(dt, 0.0), 0.1)
         if dt <= 0:
             return
@@ -147,7 +156,7 @@ class UseCases:
                     if not path.path:
                         self.player_path.pop(pid, None)
 
-        # 2) 双人模式：P2 WASD 驾驶 + J 沿车头开火（无 AI）
+        # 2) 双人模式：P2 A/D 原地转向 + W/S 前进后退 + J 沿车头开火（无 AI）
         if self.mode == "versus":
             self._tick_manual_wasd(dt)
 
@@ -157,13 +166,14 @@ class UseCases:
             if self.ai_enabled:
                 self._tick_agents(dt)
 
-        # 4) 子弹飞行 / 反弹 / 命中 / 复活
+        # 4) 子弹飞行 / 反弹 / 命中 / 本局结束判定
         self.world.step_bullets(dt)
 
-    # ---- 双人模式：P2 WASD 输入 ----
-    def set_manual_input(self, tank_id: str, dx: float, dy: float, firing: bool) -> None:
-        """由表现层每帧写入 P2 的 WASD 方向向量与 J 开火按键状态。"""
-        self.manual_inputs[tank_id] = (float(dx), float(dy), bool(firing))
+    # ---- 双人模式：P2 坦克式输入 ----
+    def set_manual_input(self, tank_id: str, turn: float, throttle: float,
+                         firing: bool) -> None:
+        """由表现层每帧写入 P2 的 A/D 转向、W/S 油门与 J 开火按键状态。"""
+        self.manual_inputs[tank_id] = (float(turn), float(throttle), bool(firing))
 
     def _tick_manual_wasd(self, dt: float) -> None:
         tid = self.wasd_tank_id
@@ -172,9 +182,9 @@ class UseCases:
         tank = self.world.tank(tid)
         if not tank or not tank.alive:
             return
-        dx, dy, firing = self.manual_inputs.get(tid, (0.0, 0.0, False))
-        if dx or dy:
-            self.world.drive_manual(tid, dx, dy, dt, speed=self.drive_speed)
+        turn, throttle, firing = self.manual_inputs.get(tid, (0.0, 0.0, False))
+        if turn or throttle:
+            self.world.drive_manual(tid, turn, throttle, dt, speed=self.drive_speed)
         if firing and tank.fire_cd <= 0 and self.world.can_fire(tid)[0]:
             self.world.fire_along(tid, tank.heading)
 
@@ -182,7 +192,9 @@ class UseCases:
         """动态难度：玩家领先 → AI 更强；AI 领先 → AI 放缓（橡皮筋平衡）。"""
         if self.mode == "versus":
             return 1.0
-        diff = self.world.scores.get("player", 0) - self.world.scores.get("enemy", 0)
+        ai_score = (self.world.scores.get("enemy", 0)
+                    + self.world.scores.get("enemy2", 0))
+        diff = self.world.scores.get("player", 0) - ai_score
         if diff > 0:
             return min(1.40, 1.0 + 0.13 * diff)
         if diff < 0:
@@ -199,8 +211,9 @@ class UseCases:
         if force or abs(q - self._emitted_difficulty) >= 0.01:
             self._emitted_difficulty = q
             scores = self.world.scores
-            leader = ("player" if scores.get("player", 0) > scores.get("enemy", 0)
-                      else "enemy" if scores.get("enemy", 0) > scores.get("player", 0)
+            ai_score = scores.get("enemy", 0) + scores.get("enemy2", 0)
+            leader = ("player" if scores.get("player", 0) > ai_score
+                      else "enemy" if ai_score > scores.get("player", 0)
                       else "tied")
             self.bus.publish(DomainEvent(Ev.DIFFICULTY_CHANGED, "ai", {
                 "factor": q, "target": round(target, 2), "leader": leader,
@@ -217,6 +230,12 @@ class UseCases:
                 continue
             tid = tank.id
             self._think_acc.setdefault(tid, 0.0)
+            # 原目标被淘汰：下帧立即重思考并重新规划路径，避免停在原地等决策间隔
+            prev = self.ai.last_intent.get(tid)
+            if prev and prev.target_id:
+                tgt = self.world.tank(prev.target_id)
+                if not tgt or not tgt.alive:
+                    self._think_acc[tid] = interval
             self._think_acc[tid] += dt
             if self._think_acc[tid] >= interval:
                 self._think_acc[tid] = 0.0
@@ -243,6 +262,13 @@ class UseCases:
                 tgt = self.world.tank(intent.target_id)
                 if tgt and tgt.alive:
                     target = tgt
+            if target is None and intent and intent.kind in ("attack", "chase"):
+                # 意图目标已淘汰：立即改选最近的存活敌人，不等下一次行为树决策
+                candidates = [t for t in self.world.tanks.values()
+                              if t.alive and t.team != tank.team]
+                if candidates:
+                    target = min(candidates, key=lambda t: math.hypot(
+                        t.x - tank.x, t.y - tank.y))
             if target is not None:
                 dist_px = math.hypot(target.x - tank.x, target.y - tank.y)
                 if dist_px < 640 and self.world.can_fire(tid)[0]:
@@ -659,7 +685,7 @@ class UseCases:
         self.start_match()
         label = "双人模式" if self.mode == "versus" else "单人模式"
         return (f"match reset: {label} · 无限对局 · 胜场/回合清零 · 新地图 #{self.world.seed}"
-                f"（每次击毁计 1 胜场并换图，直到主动退出）")
+                f"（每局最后存活者计 1 胜场并换图，直到主动退出）")
 
     def uc_demo(self, cmd: Command) -> list[str]:
         """一键路演演示：依次触发各算法模块并输出可观察结果。"""
@@ -710,7 +736,7 @@ class UseCases:
             return None
 
     def _on_round_started(self, e: DomainEvent) -> None:
-        """每次击毁后的下一回合：新地图生效，清掉旧地图上的寻路/对比面板数据。"""
+        """每局结束后的下一回合：新地图生效，清掉旧地图上的寻路/对比面板数据。"""
         for key in ("compare", "path", "nav"):
             self.last_report.pop(key, None)
         self.player_path.clear()
@@ -722,6 +748,8 @@ class UseCases:
             self.stream.clear_entity(tank.id)
             if not tank.human:
                 tank.fire_cd = 0.6        # 新图开局给玩家一点反应时间
+                # 换图后立即触发一次 AI 决策，避免新图开局静止一个决策间隔
+                self._think_acc[tank.id] = self.ai_interval
 
     def _on_tank_spawned(self, e: DomainEvent) -> None:
         if not e.payload.get("respawn"):
@@ -729,7 +757,7 @@ class UseCases:
         tid = e.payload.get("tank") or e.aggregate_id
         self.ai.last_path.pop(tid, None)
         self.ai.last_intent.pop(tid, None)
-        self._think_acc[tid] = 0.0
+        self._think_acc[tid] = self.ai_interval
         self.player_path.pop(tid, None)
         self.stream.clear_entity(tid)
         self.last_agent_report.pop(tid, None)

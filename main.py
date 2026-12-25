@@ -69,7 +69,7 @@ class App:
 def banner() -> None:
     print("=" * 72)
     print("  坦克动荡 Tank Turbulence · 算法设计及应用期末项目")
-    print("  1v1 一击必杀 · 子弹镜面反弹可自伤 · AI 安全开火 + 躲弹")
+    print("  1 玩家 vs 2 AI · 一击必杀淘汰制 · 子弹镜面反弹可自伤 · AI 安全开火 + 躲弹")
     print("  5 模块：M4 寻路 / M3 决策(行为树+背包DP) / M2 检索 / M5 指令 / M1 事件流")
     print("  help 查看命令；plan compare / ai think / bag optimize / threat topk / demo")
     print("  空回车 = 推进 0.2 秒；quit 退出")

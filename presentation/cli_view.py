@@ -30,7 +30,7 @@ def render_map(world) -> str:
             lines.append("+" + "---+" * COLS)
     lines.append(f"地图 #{world.seed} · 第 {world.round_no} 回合（随机生成） | "
                  f"图例: P 玩家  E 敌方")
-    lines.append("一击必杀 · 子弹反弹可自伤 · 每次击毁换新地图 | 输入 help 查看全部命令")
+    lines.append("一击必杀淘汰 · 子弹反弹可自伤 · 最后存活者胜出并换新地图 | 输入 help 查看全部命令")
     return "\n".join(lines)
 
 
