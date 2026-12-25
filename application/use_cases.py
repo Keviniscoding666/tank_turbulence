@@ -66,6 +66,7 @@ class UseCases:
         self._move_history: list[dict] = []
 
         self.bus.subscribe(Ev.TANK_SPAWNED, self._on_tank_spawned)
+        self.bus.subscribe(Ev.TANK_DIED, self._on_tank_died)
         self.bus.subscribe(Ev.ROUND_STARTED, self._on_round_started)
 
     # ---- 对局生命周期 ----
@@ -287,12 +288,16 @@ class UseCases:
             if tid in ai_missile_owners:
                 continue                    # 发射导弹后 AI 坦克停在原地
             self._think_acc.setdefault(tid, 0.0)
-            # 原目标被淘汰：下帧立即重思考并重新规划路径，避免停在原地等决策间隔
+            # 原目标被淘汰，或旧路径为空/不可达：下帧立即重思考，避免停在原地
             prev = self.ai.last_intent.get(tid)
             if prev and prev.target_id:
                 tgt = self.world.tank(prev.target_id)
                 if not tgt or not tgt.alive:
                     self._think_acc[tid] = interval
+            cur_path = self.ai.last_path.get(tid)
+            if (cur_path is None or not getattr(cur_path, "found", False)
+                    or not getattr(cur_path, "path", None)):
+                self._think_acc[tid] = interval
             self._think_acc[tid] += dt
             if self._think_acc[tid] >= interval:
                 self._think_acc[tid] = 0.0
@@ -861,6 +866,23 @@ class UseCases:
                 tank.fire_cd = 0.6        # 新图开局给玩家一点反应时间
                 # 换图后立即触发一次 AI 决策，避免新图开局静止一个决策间隔
                 self._think_acc[tank.id] = self.ai_interval
+
+    def _on_tank_died(self, e: DomainEvent) -> None:
+        """坦克阵亡时清理其 AI 决策与导弹导航状态，避免残留状态影响其他智能体。"""
+        tid = e.aggregate_id
+        self.ai.blackboards.pop(tid, None)
+        self.ai.last_path.pop(tid, None)
+        self.ai.last_intent.pop(tid, None)
+        self._think_acc.pop(tid, None)
+        self.player_path.pop(tid, None)
+        self.aim_points.pop(tid, None)
+        self.last_agent_report.pop(tid, None)
+        # World.apply_hit 已移除阵亡者的导弹，这里同步清理失效的导航路径
+        live = {m.id for m in self.world.missiles}
+        for mid in list(self.ai_missile_paths):
+            if mid not in live:
+                self.ai_missile_paths.pop(mid, None)
+                self._ai_missile_nav_acc.pop(mid, None)
 
     def _on_tank_spawned(self, e: DomainEvent) -> None:
         if not e.payload.get("respawn"):

@@ -81,7 +81,8 @@ def build_tank_tree() -> BTNode:
     """坦克根行为树：危险撤退 > 捡附近道具 > 攻击 > 追击 > 巡逻。
 
     一击必杀模式下没有「残血」概念：撤退由 M1 滑动窗口威胁等级（ai force threat）
-    或弹道预测（来袭炮弹）触发；安全且未携带道具时先去捡附近道具再攻击。
+    或弹道预测（来袭炮弹）触发；安全、未携带道具且无贴脸敌人时先去捡附近道具，
+    敌人已在 2 格内则直接攻击，不再争抢道具。
     """
     return Selector(
         "root",
@@ -90,9 +91,10 @@ def build_tank_tree() -> BTNode:
                            lambda b: b.threat_level == "HIGH" or b.bullet_danger),
                  Action("set RETREAT", "retreat")),
         Sequence("拾取道具",
-                 Condition("无道具 and 附近≤5格有道具",
-                           lambda b: (b.carry is None and b.nearest_pickup is not None
-                                      and b.pickup_dist <= 5)),
+                 Condition("附近≤5格有可拾取道具 and 无贴脸敌人",
+                           lambda b: (b.nearest_pickup is not None
+                                      and b.pickup_dist <= 5
+                                      and b.nearest_enemy_dist > 2)),
                  Action("set PICKUP", "pickup")),
         Sequence("攻击",
                  Condition("dist<=5 and ammo>0",

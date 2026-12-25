@@ -20,6 +20,7 @@ class Blackboard:
     current_intent: str | None = None
     map_version: int = 0
     bullet_danger: bool = False     # 弹道预测：敌方/自弹反弹后即将命中自己
-    carry: str | None = None        # 当前携带道具（持有则不再去捡）
+    carry: str | None = None        # 当前携带主动道具（持有则不再去捡）
+    shield: bool = False            # 是否已有护盾（已有时不再去捡护盾）
     nearest_pickup: Coord | None = None  # 最近的可拾取道具格
     pickup_dist: int = 999          # 到最近道具的曼哈顿格距

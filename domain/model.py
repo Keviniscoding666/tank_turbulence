@@ -45,6 +45,7 @@ class Tank:
     fire_cd: float = 0.0            # 开火冷却计时
     respawn_in: float = 0.0         # >0 表示本局结束后换图重开的倒计时
     carry: str | None = None        # 当前携带道具：pierce_beam / remote_missile
+    shield: bool = False            # 护盾：抵消一次致命伤害后消失
 
     def as_dict(self) -> dict[str, Any]:
         return {"id": self.id, "team": self.team, "pos": self.pos,

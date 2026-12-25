@@ -46,6 +46,19 @@ class AIController:
         path = self.pathfinding.plan_points(algo, self.world.fine_graph,
                                             (me.x, me.y), goal_px,
                                             source=source, owner=tank_id)
+        if not path.found:
+            # 目标格不可达时退回巡逻目标，保证存活 AI 始终有可走路径
+            fallback = self.world.arena.cell_center(
+                self.world.map.width - 2, self.world.map.height - 2)
+            path = self.pathfinding.plan_points(algo, self.world.fine_graph,
+                                                (me.x, me.y), fallback,
+                                                source=source, owner=tank_id)
+        if (path.found and not path.path
+                and math.hypot(goal_px[0] - me.x, goal_px[1] - me.y) > 12.0):
+            # 起点与终点落在同一精细子格时 plan_points 会给出空路径，
+            # 补一段直线让 AI 仍能走到近处道具 / 目标，避免原地停住
+            path.path = [goal_px]
+            path.points = [goal_px]
         self.last_path[tank_id] = path
         return intent, path
 

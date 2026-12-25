@@ -135,6 +135,7 @@ class World:
             t.fire_cd = 0.0
             t.respawn_in = 0.0
             t.carry = None
+            t.shield = False
             t.alive = True
             placed.setdefault(t.team, []).append(pos)
         self.spawn_pickups()
@@ -398,10 +399,10 @@ class World:
 
     # ---- 地图道具：穿墙光束 / 遥控导弹 ----
     def spawn_pickups(self) -> None:
-        """每张地图生成 6 个道具（穿墙光束、遥控导弹各 3 个），避开坦克与彼此。"""
+        """每张地图生成 9 个道具（穿墙光束、遥控导弹、护盾各 3 个），避开坦克与彼此。"""
         self.pickups.clear()
         occupied = {t.pos for t in self.tanks.values() if t.alive}
-        for kind in ("pierce_beam", "remote_missile"):
+        for kind in ("pierce_beam", "remote_missile", "shield"):
             for _ in range(3):
                 cell = self._pickup_cell(occupied)
                 occupied.add(cell)
@@ -431,18 +432,28 @@ class World:
         return self.rng.choice(pool)
 
     def check_pickups(self) -> None:
-        """坦克边缘碰到道具图标边缘即拾取（中心距 ≤ 坦克半径 + 图标半径），每人最多带一个。"""
+        """坦克边缘碰到道具图标边缘即拾取（中心距 ≤ 坦克半径 + 图标半径）。
+
+        主动道具每人最多携带一个；护盾为被动状态，拾取后一直生效直到抵消一次致命伤害。
+        """
         if not self.pickups or self._round_reset_at is not None:
             return
         touch_dist = TANK_CLEARANCE + PICKUP_RADIUS
         for t in self.tanks.values():
-            if not t.alive or t.carry is not None:
+            if not t.alive:
                 continue
             for pid, p in list(self.pickups.items()):
                 if p.taken or math.hypot(t.x - p.x, t.y - p.y) > touch_dist:
                     continue
+                if p.kind == "shield":
+                    if t.shield:
+                        continue
+                    t.shield = True
+                else:
+                    if t.carry is not None:
+                        continue
+                    t.carry = p.kind
                 p.taken = True
-                t.carry = p.kind
                 del self.pickups[pid]
                 self._emit(Ev.PICKUP_TAKEN, t.id, {
                     "pickup": pid, "kind": p.kind, "pos": p.pos,
@@ -745,9 +756,23 @@ class World:
         if (not target or not target.alive
                 or self._round_reset_at is not None):
             return 0
+        if target.shield:
+            # 护盾抵消一次致命伤害，坦克存活且不计分、不结束本局
+            target.shield = False
+            self._emit(Ev.SHIELD_BLOCKED, target.id, {
+                "by": source_id or "", "pos": (round(target.x, 1),
+                                               round(target.y, 1)),
+            })
+            return 0
         target.alive = False
         target.fire_cd = 0.0
+        target.carry = None
         target.respawn_in = 0.0        # 本局内不再复活，等本局结束换图时统一重开
+        # 发射者阵亡时其遥控导弹一并失效，避免残留孤儿导弹继续影响其他 AI
+        for m in list(self.missiles):
+            if m.owner_id == target.id:
+                self.missiles.remove(m)
+                self._emit(Ev.MISSILE_EXPIRED, target.id, {"missile": m.id})
         self.death_sites[target.id] = (target.x, target.y)
         pos = (round(target.x, 1), round(target.y, 1))
         self._emit(Ev.DAMAGE_APPLIED, target.id, {

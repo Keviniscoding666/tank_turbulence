@@ -53,9 +53,14 @@ class PerceptionService:
         bb.self_pos = me.pos
         bb.self_ammo = me.ammo
         bb.carry = me.carry
+        bb.shield = me.shield
         bb.map_version = self.world.map_version
+        # 只把当前真正可拾取的道具写入黑板，避免 AI 追着已无法拾取的同类道具停住
         pickups = [(abs(p.pos[0] - me.pos[0]) + abs(p.pos[1] - me.pos[1]), p.pos)
-                   for p in self.world.pickups.values() if not p.taken]
+                   for p in self.world.pickups.values()
+                   if not p.taken
+                   and not (p.kind == "shield" and me.shield)
+                   and not (p.kind != "shield" and me.carry is not None)]
         if pickups:
             bb.pickup_dist, bb.nearest_pickup = min(pickups, key=lambda x: x[0])
         else:

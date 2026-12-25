@@ -240,6 +240,7 @@ class PygameView:
         bus.subscribe(Ev.TANK_SPAWNED, self._on_spawned)
         bus.subscribe(Ev.ROUND_STARTED, self._on_round_started)
         bus.subscribe(Ev.PICKUP_TAKEN, self._on_pickup_taken)
+        bus.subscribe(Ev.SHIELD_BLOCKED, self._on_shield_blocked)
 
     # ---- 文本缓存 ----
     def _text_surf(self, text, size: int, color, bold: bool = False) -> pygame.Surface:
@@ -900,8 +901,16 @@ class PygameView:
         kind = e.payload.get("kind")
         if kind == "pierce_beam":
             self._push_output(f"{e.aggregate_id} 拾取【穿墙光束】：左键发射，红色虚线提示弹道，一次性穿墙击杀")
-        else:
+        elif kind == "remote_missile":
             self._push_output(f"{e.aggregate_id} 拾取【遥控导弹】：左键发射后坦克停在原地，鼠标控制导弹，30s 未命中自动消失")
+        else:
+            self._push_output(f"{e.aggregate_id} 拾取【护盾】：抵消一次致命伤害后消失")
+
+    def _on_shield_blocked(self, e: DomainEvent) -> None:
+        pos = e.payload.get("pos") or (0, 0)
+        self._ring(pos[0], pos[1], C["good"], max_r=54, life=0.5)
+        self._floater(pos[0], pos[1] - 34, "护盾抵消!", C["good"], 17, 1.0)
+        self._push_output(f"{e.aggregate_id} 护盾抵消了一次致命伤害")
 
     def _on_round_started(self, e: DomainEvent) -> None:
         """每局结束后换新地图：清掉旧地图特效/搜索可视化，控制台提示新回合。"""
@@ -1072,7 +1081,6 @@ class PygameView:
         self._draw_path_line(ws)
         if self.debug_ai:
             self._draw_debug_ai(ws)
-        self._draw_respawn_markers(ws)
         self._draw_pickups(ws)
         self._draw_beam_hint(ws)
         self._draw_bullets(ws)
@@ -1164,20 +1172,6 @@ class PygameView:
             self._text(label, 11, col, int(tank.x), int(tank.y) + 30,
                        bold=True, center=True, surf=ws)
 
-    def _draw_respawn_markers(self, ws) -> None:
-        for tid, (dx, dy) in self.app.world.death_sites.items():
-            tank = self.app.world.tanks.get(tid)
-            if not tank or tank.alive:
-                continue
-            col = (C["player"] if tank.team == "player"
-                   else C["ally"] if tank.team == "enemy2" else C["enemy"])
-            pulse = 0.5 + 0.5 * math.sin(self.time * 6)
-            pygame.draw.circle(ws, col, (int(dx), int(dy)), int(13 + 7 * pulse), 2)
-            label = (f"换图 {tank.respawn_in:.1f}s"
-                     if self.app.world.round_resetting else "已淘汰")
-            self._text(label, 12, col, int(dx), int(dy) + 27,
-                       bold=True, center=True, surf=ws)
-
     def _draw_bullets(self, ws) -> None:
         for b in self.app.world.bullets:
             px, py = int(b.pos[0]), int(b.pos[1])
@@ -1193,8 +1187,9 @@ class PygameView:
             pygame.draw.circle(ws, (255, 255, 255), (px, py), 1)
 
     def _draw_pickups(self, ws) -> None:
-        """地图上两个道具图标：红色菱形=穿墙光束，橙色圆+箭头=遥控导弹。"""
+        """道具图标：红色菱形=穿墙光束，橙色圆+箭头=遥控导弹，绿色盾形=护盾。"""
         pulse = 0.5 + 0.5 * math.sin(self.time * 4)
+        names = {"pierce_beam": "光束", "remote_missile": "导弹", "shield": "护盾"}
         for p in self.app.world.pickups.values():
             if p.taken:
                 continue
@@ -1206,6 +1201,13 @@ class PygameView:
                                               (cx, cy + r), (cx - r, cy)])
                 pygame.draw.line(ws, C["white"], (cx - 6, cy), (cx + 6, cy), 2)
                 pygame.draw.line(ws, C["white"], (cx, cy - 6), (cx, cy + 6), 2)
+            elif p.kind == "shield":
+                col = C["good"]
+                pygame.draw.polygon(ws, col, [
+                    (cx, cy - r), (cx + r - 2, cy - r + 4),
+                    (cx + r - 4, cy + 4), (cx, cy + r),
+                    (cx - r + 4, cy + 4), (cx - r + 2, cy - r + 4)])
+                pygame.draw.line(ws, C["white"], (cx, cy - 6), (cx, cy + 5), 2)
             else:
                 col = C["accent"]
                 pygame.draw.circle(ws, col, (cx, cy), r)
@@ -1213,8 +1215,8 @@ class PygameView:
                                                      (cx - 4, cy - 5),
                                                      (cx - 4, cy + 5)])
             pygame.draw.circle(ws, col, (cx, cy), r + 4, 1)
-            self._text("光束" if p.kind == "pierce_beam" else "导弹",
-                       11, col, cx, cy + r + 12, bold=True, center=True, surf=ws)
+            self._text(names.get(p.kind, ""), 11, col, cx, cy + r + 12,
+                       bold=True, center=True, surf=ws)
 
     def _draw_beam_hint(self, ws) -> None:
         """持有穿墙光束时用红色虚线提示弹道；发射后的光束短暂高亮显示。"""
@@ -1305,6 +1307,10 @@ class PygameView:
                          "AI1" if t.team == "enemy" else
                          "AI2" if t.team == "enemy2" else "AI")
             self._text(label, 11, col, cx, cy - 40, bold=True, center=True, surf=ws)
+            if t.shield:
+                pulse = 0.5 + 0.5 * math.sin(self.time * 5)
+                pygame.draw.circle(ws, C["good"], (cx, cy),
+                                   22 + int(2 * pulse), 2)
             if t.carry:
                 tag = "光束" if t.carry == "pierce_beam" else "导弹"
                 self._text(f"[{tag}]", 11,
@@ -1514,7 +1520,7 @@ class PygameView:
                 self._text("无 AI 智能体（spawn 1 enemy 生成）", 12, C["dim"],
                            sx + 24, sy + 232)
             for i, tank in enumerate(agents[:2]):
-                row_y = sy + 224 + i * 33
+                row_y = sy + 222 + i * 30
                 col, dark = self._team_colors(tank)
                 pygame.draw.circle(self.screen, col, (sx + 28, row_y + 9), 4)
                 self._text(f"{tank.id} · 敌方", 13, C["ink"], sx + 38, row_y, bold=True)
@@ -1539,9 +1545,9 @@ class PygameView:
                     self._text("待决策…", 12, C["muted"], sx + SIDE_W - 20, row_y + 2,
                                right=True)
             self._text("开火前弹道模拟：确认先命中敌人且不自伤", 12, C["dim"],
-                       sx + 24, sy + 274)
+                       sx + 24, sy + 290)
             self._text("来袭炮弹 / 强制威胁 → 撤退到安全格（A*）", 12, C["dim"],
-                       sx + 24, sy + 292)
+                       sx + 24, sy + 306)
 
         # ---- 背包 DP（0-1 背包补给清单演示）----
         bag_card_y = 332
@@ -1673,6 +1679,7 @@ class PygameView:
                 "注意：刚出膛的子弹不伤自己，反弹回来的炮弹会打死自己",
                 "道具：压到红色菱形=穿墙光束（红色虚线提示弹道，左键一次性穿墙击杀）",
                 "道具：压到橙色圆形=遥控导弹（左键发射后坦克不动，鼠标控导弹，30s 自动消失）",
+                "道具：压到绿色盾形=护盾（持续生效，抵消一次致命伤害后消失）",
                 "双人模式：P1 鼠标同上；P2 A/D 原地转向，W 前进 S 后退，J 开火（无 AI）",
                 "单人模式双 AI：安全开火 + 躲弹，AI 之间也会互相攻击",
                 "I 行为树 · P 三算法对比 · B 背包 DP · T Top-K · R 回放",

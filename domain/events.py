@@ -57,6 +57,7 @@ class Ev:
     # 道具（穿墙光束 / 遥控导弹）
     PICKUP_SPAWNED = "pickup.spawned"
     PICKUP_TAKEN = "pickup.taken"
+    SHIELD_BLOCKED = "shield.blocked"
     BEAM_FIRED = "beam.fired"
     MISSILE_LAUNCHED = "missile.launched"
     MISSILE_EXPIRED = "missile.expired"

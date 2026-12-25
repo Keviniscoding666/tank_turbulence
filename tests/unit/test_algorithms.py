@@ -439,9 +439,10 @@ class DomainCombatTests(unittest.TestCase):
         a = world.add_tank("player", p_pos, human=True)
         b = world.add_tank("enemy", e_pos)
         world.spawn_pickups()
-        self.assertEqual(len(world.pickups), 6)
+        self.assertEqual(len(world.pickups), 9)
         self.assertEqual([sum(1 for p in world.pickups.values() if p.kind == k)
-                          for k in ("pierce_beam", "remote_missile")], [3, 3])
+                          for k in ("pierce_beam", "remote_missile", "shield")],
+                         [3, 3, 3])
         beam_p = next(p for p in world.pickups.values() if p.kind == "pierce_beam")
         # 压到道具图标即拾取
         a.x, a.y = beam_p.x, beam_p.y
@@ -488,6 +489,29 @@ class DomainCombatTests(unittest.TestCase):
         world.step_missiles(0.6)
         self.assertFalse(b.alive)
         self.assertEqual(world.missiles, [])
+
+
+    def test_shield_blocks_one_lethal_hit_then_expires(self):
+        world = World(seed=2026, bus=InMemoryEventBus(), clock=FakeClock())
+        p_pos, e_pos = self._open_pair(world)
+        a = world.add_tank("player", p_pos, human=True)
+        b = world.add_tank("enemy", e_pos)
+        world.spawn_pickups()
+        shield_p = next(p for p in world.pickups.values() if p.kind == "shield")
+        b.x, b.y = shield_p.x, shield_p.y
+        world.check_pickups()
+        self.assertTrue(b.shield)
+        # 第一次致命伤害被护盾抵消：坦克存活、不计分、不换图
+        self.assertEqual(world.apply_hit(b, source_id=a.id), 0)
+        self.assertTrue(b.alive)
+        self.assertFalse(b.shield)
+        self.assertEqual(world.scores["player"], 0)
+        self.assertFalse(world.round_resetting)
+        # 第二次致命伤害正常击杀
+        self.assertEqual(world.apply_hit(b, source_id=a.id), 1)
+        self.assertFalse(b.alive)
+        self.assertEqual(world.scores["player"], 1)
+        self.assertTrue(world.round_resetting)
 
 
 if __name__ == "__main__":

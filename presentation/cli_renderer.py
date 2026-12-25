@@ -15,7 +15,7 @@ class CLIRenderer:
                    Ev.TANK_DIED, Ev.WINDOW_UPDATED, Ev.TANK_FIRED,
                    Ev.COMMAND_SCHEDULED, Ev.PATH_INVALIDATED,
                    Ev.TANK_SPAWNED, Ev.ROUND_STARTED,
-                   Ev.PICKUP_TAKEN, Ev.BEAM_FIRED,
+                   Ev.PICKUP_TAKEN, Ev.BEAM_FIRED, Ev.SHIELD_BLOCKED,
                    Ev.MISSILE_LAUNCHED, Ev.MISSILE_EXPIRED):
             bus.subscribe(et, self.on_event)
 
@@ -78,8 +78,11 @@ class CLIRenderer:
             if p.get("respawn"):
                 print(f"[RESPAWN] {p.get('tank')} team={p.get('team')} pos={p.get('pos')}")
         elif e.type == Ev.PICKUP_TAKEN:
-            name = "穿墙光束" if p.get("kind") == "pierce_beam" else "遥控导弹"
+            name = {"pierce_beam": "穿墙光束", "remote_missile": "遥控导弹",
+                    "shield": "护盾"}.get(p.get("kind"), p.get("kind"))
             print(f"[PICKUP] {e.aggregate_id} 拾取 {name}（{p.get('kind')}）")
+        elif e.type == Ev.SHIELD_BLOCKED:
+            print(f"[SHIELD] {e.aggregate_id} 护盾抵消一次致命伤害")
         elif e.type == Ev.BEAM_FIRED:
             print(f"[BEAM] {e.aggregate_id} 发射穿墙光束 {p.get('start')} -> {p.get('end')}")
         elif e.type == Ev.MISSILE_LAUNCHED:
