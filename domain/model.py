@@ -19,6 +19,11 @@ RESPAWN_DELAY = 1.0         # 本局结束到换图重开的过渡时间（秒�
 BAG_CAPACITY = 6            # 0-1 背包 DP 容量（仅用于 M3 补给清单优化演示）
 LETHAL_DAMAGE = 100         # 一击必杀在事件流中的伤害权重（M1 滑动窗口）
 BULLET_SPEED = 175.0        # 炮弹速度（像素/秒，放慢操作节奏）
+TANK_SPEED = 85.0           # 坦克基础移动速度（像素/秒）
+PICKUP_RADIUS = 16.0        # 道具图标半径；坦克边缘触到图标边缘即拾取（判定=坦克半径+此值）
+MISSILE_TTL = 30.0          # 遥控导弹未命中自动消失时间（秒）
+MISSILE_SPEED = TANK_SPEED  # 遥控导弹飞行速度（与坦克移动速度一致）
+BEAM_VISUAL_LIFE = 0.25     # 穿墙光束视觉残留时间（秒）
 
 
 @dataclass
@@ -39,6 +44,7 @@ class Tank:
     human: bool = False             # True = 玩家操控；False = AI 控制器驱动
     fire_cd: float = 0.0            # 开火冷却计时
     respawn_in: float = 0.0         # >0 表示本局结束后换图重开的倒计时
+    carry: str | None = None        # 当前携带道具：pierce_beam / remote_missile
 
     def as_dict(self) -> dict[str, Any]:
         return {"id": self.id, "team": self.team, "pos": self.pos,
@@ -63,6 +69,46 @@ class Bullet:
 
     def position(self) -> tuple[float, float]:
         return self.pos
+
+
+@dataclass
+class Pickup:
+    """地图上的可拾取道具：坦克压到图标即获得。"""
+    id: str
+    kind: str                       # pierce_beam / remote_missile
+    pos: Coord
+    x: float
+    y: float
+    taken: bool = False
+
+
+@dataclass
+class Beam:
+    """穿墙光束的视觉残留（发射瞬间已判定命中，一次性穿墙）。"""
+    id: str
+    owner_id: str
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    life: float = BEAM_VISUAL_LIFE
+
+
+@dataclass
+class Missile:
+    """遥控导弹：发射后由玩家鼠标导航控制飞行，30s 未命中自动消失。"""
+    id: str
+    owner_id: str
+    owner_team: str
+    x: float
+    y: float
+    heading: float = 0.0
+    speed: float = MISSILE_SPEED
+    ttl: float = MISSILE_TTL
+    bounces: int = 0
+    bounce_lock: float = 0.0        # 反弹/脱困后短暂锁定航向，避免导航立刻扭回墙面
+    stall: float = 0.0              # 几乎未移动的累计时间（检测墙角卡死）
+    bounce_burst: float = 0.0       # 短时间连续反弹计数（检测墙角来回弹）
 
 
 @dataclass
@@ -124,7 +170,7 @@ class Command:
 
 @dataclass
 class Intent:
-    kind: Literal["attack", "retreat", "chase", "patrol"]
+    kind: Literal["attack", "retreat", "pickup", "chase", "patrol"]
     target_id: str | None = None
     target_pos: Coord | None = None
 

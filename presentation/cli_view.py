@@ -12,6 +12,9 @@ def render_map(world) -> str:
         if not t.alive:
             continue
         occ[t.pos] = "P" if (t.human or t.team == "player") else "E"
+    for p in getattr(world, "pickups", {}).values():
+        if not p.taken and p.pos not in occ:
+            occ[p.pos] = "B" if p.kind == "pierce_beam" else "M"
     lines = ["+" + "---+" * COLS]
     for y in range(ROWS):
         row = "|"
@@ -29,7 +32,7 @@ def render_map(world) -> str:
         else:
             lines.append("+" + "---+" * COLS)
     lines.append(f"地图 #{world.seed} · 第 {world.round_no} 回合（随机生成） | "
-                 f"图例: P 玩家  E 敌方")
+                 f"图例: P 玩家  E 敌方  B 穿墙光束  M 遥控导弹")
     lines.append("一击必杀淘汰 · 子弹反弹可自伤 · 最后存活者胜出并换新地图 | 输入 help 查看全部命令")
     return "\n".join(lines)
 

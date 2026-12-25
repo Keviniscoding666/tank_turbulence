@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import random
 import time
 
 from domain.algorithms.m1_stream import EventStreamService
@@ -16,13 +17,15 @@ from domain.algorithms.m5_command import CommandService, help_text
 from domain.arena import COLS, ROWS, TANK_CLEARANCE
 from domain.blackboard import Blackboard
 from domain.events import DomainEvent, Ev
-from domain.model import BAG_CAPACITY, Command, PathOptions
+from domain.model import BAG_CAPACITY, TANK_SPEED, Command, PathOptions
 from domain.services.ai_controller import AIController
 from domain.services.perception import PerceptionService
 from domain.world import World
 
 AI_BASE_INTERVAL = 0.90     # AI 行为树/寻路决策间隔（秒）
 AI_BASE_COOLDOWN = 1.00     # AI 开火冷却（秒）：避免连续喷射，留出瞄准与安全判定时间
+AI_BEAM_MISS_CHANCE = 0.50  # AI 发射穿墙光束打偏概率
+AI_BEAM_MISS_ANGLE = (0.25, 0.45)  # 打偏角度范围（弧度，约 14°~26°）
 
 
 class UseCases:
@@ -47,7 +50,7 @@ class UseCases:
         self.cmd_output: list[str] = []
         self.ai_enabled = True
         self.ai_interval = AI_BASE_INTERVAL
-        self.drive_speed = 85.0         # 坦克行驶速度（像素/秒，放慢操作节奏）
+        self.drive_speed = TANK_SPEED   # 坦克行驶速度（像素/秒，导弹速度与其一致）
         self.nav_algo = "astar"
         self.player_path: dict[str, object] = {}
         self.aim_points: dict[str, tuple[float, float]] = {}   # 鼠标指针世界坐标（车头/炮口朝向目标）
@@ -58,6 +61,8 @@ class UseCases:
         self.difficulty = 1.0
         self._emitted_difficulty = 1.0
         self._think_acc: dict[str, float] = {}
+        self.ai_missile_paths: dict[str, object] = {}
+        self._ai_missile_nav_acc: dict[str, float] = {}
         self._move_history: list[dict] = []
 
         self.bus.subscribe(Ev.TANK_SPAWNED, self._on_tank_spawned)
@@ -87,6 +92,8 @@ class UseCases:
         self.aim_points.clear()
         self.manual_inputs.clear()
         self._think_acc.clear()
+        self.ai_missile_paths.clear()
+        self._ai_missile_nav_acc.clear()
         self._move_history.clear()
         self.last_agent_report.clear()
         self.last_report.clear()
@@ -110,6 +117,7 @@ class UseCases:
         self.wasd_tank_id = enemy.id if versus else None
         for tank in spawned:
             self.retrieval.index([tank])
+        self.world.spawn_pickups()
         self._update_difficulty(0.0, force=True)
 
     def tick_seconds(self, seconds: float, step: float = 1.0 / 60.0) -> None:
@@ -130,8 +138,14 @@ class UseCases:
             self.world.step_bullets(dt)
             return
 
+        self.world.check_pickups()
+        missile = self._controlled_missile()
+
         # 0) 指针朝向：车头与炮口一起平滑转向鼠标指针方向（带炮口碰撞，不穿墙）
-        for pid, aim in self.aim_points.items():
+        # 遥控导弹期间：坦克停在原地，鼠标改为控制导弹飞行方向
+        if missile is not None:
+            self.player_path.clear()
+        for pid, aim in ({} if missile is not None else self.aim_points.items()):
             tank = self.world.tank(pid)
             if not tank or not tank.alive:
                 continue
@@ -166,8 +180,10 @@ class UseCases:
             if self.ai_enabled:
                 self._tick_agents(dt)
 
-        # 4) 子弹飞行 / 反弹 / 命中 / 本局结束判定
+        # 4) 子弹 / 遥控导弹推进与命中 / 本局结束判定
         self.world.step_bullets(dt)
+        if not self.world.round_resetting:
+            self.world.step_missiles(dt)
 
     # ---- 双人模式：P2 坦克式输入 ----
     def set_manual_input(self, tank_id: str, turn: float, throttle: float,
@@ -225,10 +241,51 @@ class UseCases:
         interval = self.ai_interval / max(0.6, factor)
         speed = self.drive_speed * min(1.12, 0.80 + 0.20 * factor)
         cooldown = AI_BASE_COOLDOWN / max(0.65, factor)
+        # AI 遥控导弹：坦克停在原地，导弹用 A* 精细图寻路到最近敌人（与 AI 坦克同理）
+        live_missiles = {m.id for m in self.world.missiles}
+        self.ai_missile_paths = {k: v for k, v in self.ai_missile_paths.items()
+                                 if k in live_missiles}
+        self._ai_missile_nav_acc = {k: v for k, v in self._ai_missile_nav_acc.items()
+                                    if k in live_missiles}
+        ai_missile_owners: set[str] = set()
+        for m in self.world.missiles:
+            owner = self.world.tank(m.owner_id)
+            if not owner or owner.human or not owner.alive:
+                continue
+            ai_missile_owners.add(owner.id)
+            if m.bounce_lock > 0:
+                continue                    # 反弹后先飞离墙面，暂不导航覆盖
+            enemies = [t for t in self.world.tanks.values()
+                       if t.alive and t.team != owner.team]
+            if not enemies:
+                continue
+            tgt = min(enemies, key=lambda t: math.hypot(
+                t.x - m.x, t.y - m.y))
+            self._ai_missile_nav_acc[m.id] = (
+                self._ai_missile_nav_acc.get(m.id, 0.0) + dt)
+            if (self._ai_missile_nav_acc[m.id] >= 0.25
+                    or m.id not in self.ai_missile_paths):
+                self._ai_missile_nav_acc[m.id] = 0.0
+                self.ai_missile_paths[m.id] = self.pathfinding.plan_points(
+                    self.nav_algo, self.world.fine_graph,
+                    (m.x, m.y), (tgt.x, tgt.y),
+                    source="ai_missile", owner=m.id)
+            path = self.ai_missile_paths.get(m.id)
+            if path is None or not getattr(path, "found", False):
+                # 无可用路径时退回到朝目标直飞
+                m.heading = math.atan2(tgt.y - m.y, tgt.x - m.x)
+                continue
+            pts = getattr(path, "path", None) or []
+            while pts and math.hypot(pts[0][0] - m.x, pts[0][1] - m.y) < 12.0:
+                pts.pop(0)
+            if pts:
+                m.heading = math.atan2(pts[0][1] - m.y, pts[0][0] - m.x)
         for tank in list(self.world.tanks.values()):
             if tank.human or not tank.alive:
                 continue
             tid = tank.id
+            if tid in ai_missile_owners:
+                continue                    # 发射导弹后 AI 坦克停在原地
             self._think_acc.setdefault(tid, 0.0)
             # 原目标被淘汰：下帧立即重思考并重新规划路径，避免停在原地等决策间隔
             prev = self.ai.last_intent.get(tid)
@@ -255,6 +312,24 @@ class UseCases:
                     turn_rate=3.2 + 0.8 * factor)
                 if consumed > 0:
                     path.path = path.path[consumed:]
+            # 持有道具时优先使用：穿墙光束（无需干净直线）/ 遥控导弹（发射后接管导弹）
+            if tank.carry and tank.fire_cd <= 0:
+                foes = [t for t in self.world.tanks.values()
+                        if t.alive and t.team != tank.team]
+                if foes:
+                    tgt = min(foes, key=lambda t: math.hypot(
+                        t.x - tank.x, t.y - tank.y))
+                    ang = math.atan2(tgt.y - tank.y, tgt.x - tank.x)
+                    if tank.carry == "pierce_beam":
+                        if random.random() < AI_BEAM_MISS_CHANCE:
+                            # AI 光束有 50% 概率打偏，-player 不受影响
+                            ang += random.choice((-1, 1)) * random.uniform(*AI_BEAM_MISS_ANGLE)
+                        self.world.fire_pierce_beam(tid, ang)
+                        continue
+                    if (tank.carry == "remote_missile"
+                            and not any(m.owner_id == tid for m in self.world.missiles)):
+                        self.world.launch_missile(tid, ang)
+                        continue
             # 炮口 = 车头方向（无独立炮塔旋转）：只有车头正对敌人且弹道安全才开火
             intent = self.ai.last_intent.get(tid)
             target = None
@@ -276,9 +351,19 @@ class UseCases:
                     # 1) 自己在场炮弹都结算完（不连发、不补刀，避免目标死后炮弹反弹自伤）
                     # 2) 弹道模拟确认是「不碰墙直接命中敌人」的干净直线球
                     own_bullets = any(b.owner_id == tid for b in self.world.bullets)
-                    if (not own_bullets
-                            and self.world.shot_outcome(tid, tank.heading) == "enemy"):
-                        self.world.fire_along(tid, tank.heading, cooldown=cooldown)
+                    if not own_bullets:
+                        if dist_px < 60.0:
+                            # 贴脸近战：先转车头对准敌人，对准后直接开火，
+                            # 不再要求「不碰墙的干净直线球」，避免近距离僵持
+                            desired = math.atan2(target.y - tank.y,
+                                                 target.x - tank.x)
+                            diff = (desired - tank.heading + math.pi) % (2 * math.pi) - math.pi
+                            if abs(diff) > 0.08:
+                                self.world.rotate_toward(tid, desired, dt, turn_rate=10.0)
+                            if abs(diff) < 0.35 or dist_px < 34.0:
+                                self.world.fire_along(tid, tank.heading, cooldown=cooldown)
+                        elif self.world.shot_outcome(tid, tank.heading) == "enemy":
+                            self.world.fire_along(tid, tank.heading, cooldown=cooldown)
 
     # ---- 命令分发 ----
     def execute(self, raw: str) -> list[str]:
@@ -372,6 +457,13 @@ class UseCases:
             x, y = float(cmd.arg(1)), float(cmd.arg(2))
         except ValueError:
             return "usage: navigate <tank_id> <x> <y> [point]"
+        missile = self._controlled_missile()
+        if missile is not None and me.human and missile.owner_id == pid:
+            # 遥控导弹期间：鼠标导航改为控制导弹飞行方向，坦克停在原地
+            self.player_path.pop(pid, None)
+            if missile.bounce_lock <= 0:
+                missile.heading = math.atan2(y - missile.y, x - missile.x)
+            return ""
         start = (me.x, me.y)
         fg = self.world.fine_graph
         if cmd.arg(3) == "point":
@@ -426,9 +518,23 @@ class UseCases:
 
     def set_aim(self, pid: str, x: float, y: float) -> None:
         """设置指针朝向目标（GUI 每次鼠标位置变化都会调用，不受寻路节流影响）。"""
+        missile = self._controlled_missile()
+        if missile is not None and missile.owner_id == pid:
+            # 遥控导弹期间：指针直接牵引导弹飞行方向；反弹锁定期内不覆盖航向
+            if missile.bounce_lock <= 0:
+                missile.heading = math.atan2(y - missile.y, x - missile.x)
+            return
         tank = self.world.tank(pid)
         if tank and tank.alive:
             self.aim_points[pid] = (x, y)
+
+    def _controlled_missile(self):
+        """返回正在被人类玩家遥控的导弹（若无则返回 None）。"""
+        for m in self.world.missiles:
+            t = self.world.tank(m.owner_id)
+            if t and t.human:
+                return m
+        return None
 
     def uc_fire(self, cmd: Command) -> str:
         shooter = cmd.arg(0)
@@ -457,6 +563,9 @@ class UseCases:
             point = (float(cmd.arg(1)), float(cmd.arg(2)))
         except ValueError:
             return "usage: firepoint <tank_id> <x> <y>"
+        missile = self._controlled_missile()
+        if missile is not None and missile.owner_id == pid:
+            return ""                       # 遥控导弹期间不切回普通发弹
         if self.world.fire_toward(pid, point):
             return ""
         _, reason = self.world.can_fire(pid)
@@ -744,6 +853,8 @@ class UseCases:
         self.ai.last_intent.clear()
         self.last_agent_report.clear()
         self._think_acc.clear()
+        self.ai_missile_paths.clear()
+        self._ai_missile_nav_acc.clear()
         for tank in self.world.tanks.values():
             self.stream.clear_entity(tank.id)
             if not tank.human:

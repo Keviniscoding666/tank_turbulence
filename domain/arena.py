@@ -277,6 +277,15 @@ class Arena:
                 return False
         return True
 
+    def shell_fits(self, x: float, y: float, margin: float) -> bool:
+        """导弹中心是否不与任何墙段/边界的碰撞带相交。"""
+        if x < margin or x > ARENA_W - margin or y < margin or y > ARENA_H - margin:
+            return False
+        for seg in self.segments_near(x, y):
+            if self.point_to_seg_dist(x, y, seg) < margin:
+                return False
+        return True
+
     def line_clear(self, x1: float, y1: float, x2: float, y2: float,
                    clearance: float) -> bool:
         """两点连线是否不碰墙（沿途采样，用于 aim / 路径平滑）。"""

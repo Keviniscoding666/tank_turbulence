@@ -239,6 +239,7 @@ class PygameView:
         bus.subscribe(Ev.TANK_DIED, self._on_died)
         bus.subscribe(Ev.TANK_SPAWNED, self._on_spawned)
         bus.subscribe(Ev.ROUND_STARTED, self._on_round_started)
+        bus.subscribe(Ev.PICKUP_TAKEN, self._on_pickup_taken)
 
     # ---- 文本缓存 ----
     def _text_surf(self, text, size: int, color, bold: bool = False) -> pygame.Surface:
@@ -603,7 +604,7 @@ class PygameView:
             return
         pid = self._player_id()
         tank = self.app.world.tank(pid)
-        if tank and tank.alive and tank.ammo > 0 and tank.fire_cd <= 0:
+        if tank and tank.alive and (tank.ammo > 0 or tank.carry) and tank.fire_cd <= 0:
             self._last_shot_cmd = self.time
             self._run(f"firepoint {pid} {lx:.1f} {ly - HUD_H:.1f}", quiet=True)
 
@@ -895,6 +896,13 @@ class PygameView:
         self.shake = max(self.shake, 13.0)
         self.sfx.play("death", 0.42)
 
+    def _on_pickup_taken(self, e: DomainEvent) -> None:
+        kind = e.payload.get("kind")
+        if kind == "pierce_beam":
+            self._push_output(f"{e.aggregate_id} 拾取【穿墙光束】：左键发射，红色虚线提示弹道，一次性穿墙击杀")
+        else:
+            self._push_output(f"{e.aggregate_id} 拾取【遥控导弹】：左键发射后坦克停在原地，鼠标控制导弹，30s 未命中自动消失")
+
     def _on_round_started(self, e: DomainEvent) -> None:
         """每局结束后换新地图：清掉旧地图特效/搜索可视化，控制台提示新回合。"""
         self._reset_fx()
@@ -973,7 +981,7 @@ class PygameView:
             return
         pid = self._player_id()
         tank = self.app.world.tank(pid)
-        if tank and tank.alive and tank.ammo > 0 and tank.fire_cd <= 0:
+        if tank and tank.alive and (tank.ammo > 0 or tank.carry) and tank.fire_cd <= 0:
             self._last_shot_cmd = self.time
             self._run(f"firepoint {pid} {lx:.1f} {ly - HUD_H:.1f}", quiet=True)
 
@@ -1065,7 +1073,10 @@ class PygameView:
         if self.debug_ai:
             self._draw_debug_ai(ws)
         self._draw_respawn_markers(ws)
+        self._draw_pickups(ws)
+        self._draw_beam_hint(ws)
         self._draw_bullets(ws)
+        self._draw_missiles(ws)
         self._draw_tanks(ws)
         self._draw_fx(ws)
 
@@ -1181,6 +1192,76 @@ class PygameView:
             pygame.draw.circle(ws, col, (px, py), 4)
             pygame.draw.circle(ws, (255, 255, 255), (px, py), 1)
 
+    def _draw_pickups(self, ws) -> None:
+        """地图上两个道具图标：红色菱形=穿墙光束，橙色圆+箭头=遥控导弹。"""
+        pulse = 0.5 + 0.5 * math.sin(self.time * 4)
+        for p in self.app.world.pickups.values():
+            if p.taken:
+                continue
+            cx, cy = int(p.x), int(p.y)
+            r = 13 + int(3 * pulse)
+            if p.kind == "pierce_beam":
+                col = C["bad"]
+                pygame.draw.polygon(ws, col, [(cx, cy - r), (cx + r, cy),
+                                              (cx, cy + r), (cx - r, cy)])
+                pygame.draw.line(ws, C["white"], (cx - 6, cy), (cx + 6, cy), 2)
+                pygame.draw.line(ws, C["white"], (cx, cy - 6), (cx, cy + 6), 2)
+            else:
+                col = C["accent"]
+                pygame.draw.circle(ws, col, (cx, cy), r)
+                pygame.draw.polygon(ws, C["white"], [(cx + 7, cy),
+                                                     (cx - 4, cy - 5),
+                                                     (cx - 4, cy + 5)])
+            pygame.draw.circle(ws, col, (cx, cy), r + 4, 1)
+            self._text("光束" if p.kind == "pierce_beam" else "导弹",
+                       11, col, cx, cy + r + 12, bold=True, center=True, surf=ws)
+
+    def _draw_beam_hint(self, ws) -> None:
+        """持有穿墙光束时用红色虚线提示弹道；发射后的光束短暂高亮显示。"""
+        red = C["bad"]
+        for pid, tank in self.app.world.tanks.items():
+            if tank.carry == "pierce_beam" and tank.alive:
+                ux, uy = math.cos(tank.heading), math.sin(tank.heading)
+                x1 = tank.x + ux * BARREL_LEN
+                y1 = tank.y + uy * BARREL_LEN
+                t_edge = float("inf")
+                for bound, v, origin in ((ARENA_W, ux, x1), (0.0, ux, x1),
+                                         (ARENA_H, uy, y1), (0.0, uy, y1)):
+                    if abs(v) > 1e-9:
+                        t = (bound - origin) / v
+                        if t > 0:
+                            t_edge = min(t_edge, t)
+                if math.isfinite(t_edge) and t_edge > 0:
+                    total = math.hypot(ux * t_edge, uy * t_edge)
+                    pos = 0.0
+                    while pos < total:
+                        a = min(pos + 9.0, total)
+                        pygame.draw.line(ws, red,
+                                         (int(x1 + ux * pos), int(y1 + uy * pos)),
+                                         (int(x1 + ux * a), int(y1 + uy * a)), 2)
+                        pos += 16.0
+        for beam in self.app.world.beams:
+            alpha = max(0, int(255 * beam.life / 0.25))
+            tmp = pygame.Surface((MAP_W, MAP_H), pygame.SRCALPHA)
+            pygame.draw.line(tmp, (*red, alpha),
+                             (int(beam.x1), int(beam.y1)),
+                             (int(beam.x2), int(beam.y2)), 9)
+            pygame.draw.line(tmp, (255, 210, 210, alpha),
+                             (int(beam.x1), int(beam.y1)),
+                             (int(beam.x2), int(beam.y2)), 3)
+            ws.blit(tmp, (0, 0))
+
+    def _draw_missiles(self, ws) -> None:
+        for m in self.app.world.missiles:
+            px, py = int(m.x), int(m.y)
+            ux, uy = math.cos(m.heading), math.sin(m.heading)
+            pygame.draw.line(ws, C["accent"],
+                             (int(px - ux * 14), int(py - uy * 14)), (px, py), 3)
+            pygame.draw.circle(ws, C["accent"], (px, py), 6)
+            pygame.draw.circle(ws, C["white"], (px, py), 2)
+            self._text(f"{m.ttl:.0f}s", 11, C["accent_dark"], px, py - 18,
+                       bold=True, center=True, surf=ws)
+
     def _team_colors(self, tank) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
         if tank.team == "player":
             return C["player"], C["player_dark"]
@@ -1224,6 +1305,11 @@ class PygameView:
                          "AI1" if t.team == "enemy" else
                          "AI2" if t.team == "enemy2" else "AI")
             self._text(label, 11, col, cx, cy - 40, bold=True, center=True, surf=ws)
+            if t.carry:
+                tag = "光束" if t.carry == "pierce_beam" else "导弹"
+                self._text(f"[{tag}]", 11,
+                           C["bad"] if t.carry == "pierce_beam" else C["accent"],
+                           cx, cy + 40, bold=True, center=True, surf=ws)
             # 弹药指示：5 个小点（剩余炮弹数）
             for i in range(MAX_SHELLS):
                 px = cx - (MAX_SHELLS - 1) * 5 + i * 10
@@ -1585,6 +1671,8 @@ class PygameView:
                 "鼠标移出窗口也继续生效（外层坐标夹回场地边缘）",
                 "左键 / 按住：沿车头方向开火；子弹镜面反弹、一击必杀；炮口有碰撞体积",
                 "注意：刚出膛的子弹不伤自己，反弹回来的炮弹会打死自己",
+                "道具：压到红色菱形=穿墙光束（红色虚线提示弹道，左键一次性穿墙击杀）",
+                "道具：压到橙色圆形=遥控导弹（左键发射后坦克不动，鼠标控导弹，30s 自动消失）",
                 "双人模式：P1 鼠标同上；P2 A/D 原地转向，W 前进 S 后退，J 开火（无 AI）",
                 "单人模式双 AI：安全开火 + 躲弹，AI 之间也会互相攻击",
                 "I 行为树 · P 三算法对比 · B 背包 DP · T Top-K · R 回放",

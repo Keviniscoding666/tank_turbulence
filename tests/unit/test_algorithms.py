@@ -433,5 +433,62 @@ class DomainCombatTests(unittest.TestCase):
         self.assertEqual(b.fire_cd, 0.0)
 
 
+    def test_pickups_spawn_on_touch_and_pierce_beam_kills_through_wall(self):
+        world = World(seed=2026, bus=InMemoryEventBus(), clock=FakeClock())
+        p_pos, e_pos = self._open_pair(world)
+        a = world.add_tank("player", p_pos, human=True)
+        b = world.add_tank("enemy", e_pos)
+        world.spawn_pickups()
+        self.assertEqual(len(world.pickups), 6)
+        self.assertEqual([sum(1 for p in world.pickups.values() if p.kind == k)
+                          for k in ("pierce_beam", "remote_missile")], [3, 3])
+        beam_p = next(p for p in world.pickups.values() if p.kind == "pierce_beam")
+        # 压到道具图标即拾取
+        a.x, a.y = beam_p.x, beam_p.y
+        world.check_pickups()
+        self.assertEqual(a.carry, "pierce_beam")
+        self.assertNotIn(beam_p.id, world.pickups)
+        # 朝敌人开火：发射穿墙光束，一次性消耗并击杀
+        ang = math.atan2(b.y - a.y, b.x - a.x)
+        self.assertTrue(world.fire_toward(a.id, (b.x, b.y)))
+        self.assertIsNone(a.carry)
+        self.assertTrue(world.beams)
+        self.assertFalse(b.alive)
+        self.assertEqual(world.scores["player"], 1)
+        # 下一次开火恢复普通炮弹
+        world.step_bullets(1.2)
+        self.assertTrue(world.fire_toward(a.id, (a.x + 100, a.y)))
+        self.assertTrue(world.bullets)
+
+    def test_remote_missile_kills_and_expires_after_30s(self):
+        world = World(seed=2026, bus=InMemoryEventBus(), clock=FakeClock())
+        p_pos, e_pos = self._open_pair(world)
+        a = world.add_tank("player", p_pos, human=True)
+        world.spawn_pickups()
+        mp = next(p for p in world.pickups.values() if p.kind == "remote_missile")
+        a.x, a.y = mp.x, mp.y
+        world.check_pickups()
+        self.assertEqual(a.carry, "remote_missile")
+        self.assertTrue(world.fire_toward(a.id, (a.x + 100, a.y)))
+        self.assertIsNone(a.carry)
+        self.assertEqual(len(world.missiles), 1)
+        # 30s 未命中自动消失
+        for _ in range(301):
+            world.step_missiles(0.1)
+        self.assertEqual(world.missiles, [])
+        self.assertTrue(world.fire_toward(a.id, (a.x + 100, a.y)))
+        self.assertTrue(world.bullets)
+        # 重新获得导弹并命中敌人：与子弹同理一击必杀
+        world.bullets.clear()
+        a.x, a.y = world.arena.cell_center(*p_pos)
+        a.carry = "remote_missile"
+        b = world.add_tank("enemy", e_pos)
+        world.fire_toward(a.id, (b.x, b.y))
+        self.assertEqual(len(world.missiles), 1)
+        world.step_missiles(0.6)
+        self.assertFalse(b.alive)
+        self.assertEqual(world.missiles, [])
+
+
 if __name__ == "__main__":
     unittest.main()

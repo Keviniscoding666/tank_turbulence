@@ -1,6 +1,8 @@
 """AI 控制器：感知 → 行为树决策 → 寻路，产出可观察的意图与路径。"""
 from __future__ import annotations
 
+import math
+
 from ..algorithms.m3_decision import DecisionService
 from ..algorithms.m4_pathfinding import PathfindingService
 from ..blackboard import Blackboard
@@ -50,8 +52,16 @@ class AIController:
     def _goal_for(self, intent: Intent, bb: Blackboard):
         if intent.kind == "retreat":
             return bb.safe_tile
+        if intent.kind == "pickup":
+            return bb.nearest_pickup
         if intent.kind in ("attack", "chase"):
             t = self.world.tank(intent.target_id or "")
-            return (t.x, t.y) if t and t.alive else None
+            if not t or not t.alive:
+                return None
+            me = self.world.tank(bb.self_id)
+            # 贴脸时不挤向敌人中心（那样路径为空会停在原地），改走远离方向拉开距离
+            if me and math.hypot(t.x - me.x, t.y - me.y) < 46.0:
+                return bb.safe_tile
+            return (t.x, t.y)
         # patrol：走到地图对角，演示寻路
         return (self.world.map.width - 2, self.world.map.height - 2)

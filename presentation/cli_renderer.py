@@ -14,7 +14,9 @@ class CLIRenderer:
                    Ev.BAG_OPTIMIZED, Ev.THREAT_RANKED, Ev.DAMAGE_APPLIED,
                    Ev.TANK_DIED, Ev.WINDOW_UPDATED, Ev.TANK_FIRED,
                    Ev.COMMAND_SCHEDULED, Ev.PATH_INVALIDATED,
-                   Ev.TANK_SPAWNED, Ev.ROUND_STARTED):
+                   Ev.TANK_SPAWNED, Ev.ROUND_STARTED,
+                   Ev.PICKUP_TAKEN, Ev.BEAM_FIRED,
+                   Ev.MISSILE_LAUNCHED, Ev.MISSILE_EXPIRED):
             bus.subscribe(et, self.on_event)
 
     def on_event(self, e: DomainEvent) -> None:
@@ -75,3 +77,13 @@ class CLIRenderer:
         elif e.type == Ev.TANK_SPAWNED:
             if p.get("respawn"):
                 print(f"[RESPAWN] {p.get('tank')} team={p.get('team')} pos={p.get('pos')}")
+        elif e.type == Ev.PICKUP_TAKEN:
+            name = "穿墙光束" if p.get("kind") == "pierce_beam" else "遥控导弹"
+            print(f"[PICKUP] {e.aggregate_id} 拾取 {name}（{p.get('kind')}）")
+        elif e.type == Ev.BEAM_FIRED:
+            print(f"[BEAM] {e.aggregate_id} 发射穿墙光束 {p.get('start')} -> {p.get('end')}")
+        elif e.type == Ev.MISSILE_LAUNCHED:
+            print(f"[MISSILE] {e.aggregate_id} 发射遥控导弹 {p.get('missile')} "
+                  f"ttl={p.get('ttl')}s（鼠标改为控制导弹，坦克停在原地）")
+        elif e.type == Ev.MISSILE_EXPIRED:
+            print(f"[MISSILE] {p.get('missile')} 30s 未命中，自动消失，恢复坦克操作")

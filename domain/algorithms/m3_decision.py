@@ -78,10 +78,10 @@ class BagPlan:
 
 
 def build_tank_tree() -> BTNode:
-    """坦克根行为树：危险撤退 > 攻击 > 追击 > 巡逻。
+    """坦克根行为树：危险撤退 > 捡附近道具 > 攻击 > 追击 > 巡逻。
 
     一击必杀模式下没有「残血」概念：撤退由 M1 滑动窗口威胁等级（ai force threat）
-    或弹道预测（来袭炮弹）触发，体现 Agent Smith 风格躲子弹。
+    或弹道预测（来袭炮弹）触发；安全且未携带道具时先去捡附近道具再攻击。
     """
     return Selector(
         "root",
@@ -89,6 +89,11 @@ def build_tank_tree() -> BTNode:
                  Condition("threat=HIGH / 炮弹来袭",
                            lambda b: b.threat_level == "HIGH" or b.bullet_danger),
                  Action("set RETREAT", "retreat")),
+        Sequence("拾取道具",
+                 Condition("无道具 and 附近≤5格有道具",
+                           lambda b: (b.carry is None and b.nearest_pickup is not None
+                                      and b.pickup_dist <= 5)),
+                 Action("set PICKUP", "pickup")),
         Sequence("攻击",
                  Condition("dist<=5 and ammo>0",
                            lambda b: b.nearest_enemy_dist <= 5 and b.self_ammo > 0),

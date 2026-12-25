@@ -54,6 +54,12 @@ class Ev:
     BULLET_BOUNCED = "bullet.bounced"
     DAMAGE_APPLIED = "damage.applied"
     TANK_DIED = "tank.died"
+    # 道具（穿墙光束 / 遥控导弹）
+    PICKUP_SPAWNED = "pickup.spawned"
+    PICKUP_TAKEN = "pickup.taken"
+    BEAM_FIRED = "beam.fired"
+    MISSILE_LAUNCHED = "missile.launched"
+    MISSILE_EXPIRED = "missile.expired"
     # 对局
     ROUND_STARTED = "round.started"
     DIFFICULTY_CHANGED = "difficulty.changed"

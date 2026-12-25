@@ -52,7 +52,14 @@ class PerceptionService:
             return bb
         bb.self_pos = me.pos
         bb.self_ammo = me.ammo
+        bb.carry = me.carry
         bb.map_version = self.world.map_version
+        pickups = [(abs(p.pos[0] - me.pos[0]) + abs(p.pos[1] - me.pos[1]), p.pos)
+                   for p in self.world.pickups.values() if not p.taken]
+        if pickups:
+            bb.pickup_dist, bb.nearest_pickup = min(pickups, key=lambda x: x[0])
+        else:
+            bb.nearest_pickup, bb.pickup_dist = None, 999
 
         enemies = [t for t in self.world.tanks.values()
                    if t.alive and t.team != me.team]

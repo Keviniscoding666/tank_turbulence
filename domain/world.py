@@ -19,8 +19,8 @@ from .arena import (ARENA_H, ARENA_W, BARREL_LEN, CELL, COLS, ROWS, SHELL_R,
                     Arena, FineGraph)
 from .events import DomainEvent, EventBusPort, Ev
 from .model import (BULLET_SPEED, FIRE_COOLDOWN, LETHAL_DAMAGE, MAX_SHELLS,
-                    RESPAWN_DELAY, BattleMap, Bullet, Coord,
-                    FLOOR, Tank)
+                    MISSILE_SPEED, MISSILE_TTL, PICKUP_RADIUS, RESPAWN_DELAY,
+                    BattleMap, Beam, Bullet, Coord, FLOOR, Missile, Pickup, Tank)
 
 __all__ = ["World", "RESPAWN_DELAY"]
 
@@ -38,6 +38,9 @@ class World:
         self.map_version = 0
         self.tanks: dict[str, Tank] = {}
         self.bullets: list[Bullet] = []
+        self.pickups: dict[str, Pickup] = {}
+        self.beams: list[Beam] = []
+        self.missiles: list[Missile] = []
         self.scores: dict[str, int] = {"player": 0, "enemy": 0}
         self.stats: dict[str, dict[str, int]] = {
             "shots": {"player": 0, "enemy": 0},
@@ -51,6 +54,7 @@ class World:
         self._elapsed = 0.0
         self._seq = 0
         self._bullet_seq = 0
+        self._pickup_seq = 0
 
     def _grid_from_arena(self) -> BattleMap:
         m = BattleMap(COLS, ROWS, [[FLOOR for _ in range(COLS)] for _ in range(ROWS)])
@@ -62,6 +66,9 @@ class World:
         """清空实体与比分，保留同一张地图，准备下一局。"""
         self.tanks.clear()
         self.bullets.clear()
+        self.pickups.clear()
+        self.beams.clear()
+        self.missiles.clear()
         self.scores = {"player": 0, "enemy": 0}
         self.stats = {"shots": {"player": 0, "enemy": 0},
                       "hits": {"player": 0, "enemy": 0},
@@ -103,10 +110,12 @@ class World:
         return self._round_reset_at is not None
 
     def _start_new_round(self) -> None:
-        """一次对决结束后的下一回合：换新随机地图、保留比分、双方在新图重开。"""
+        """一局结束后的下一回合：换新随机地图、保留比分、全员重开并刷新两个道具。"""
         self._round_reset_at = None
         self._rebuild_map(self._next_seed())
         self.bullets.clear()
+        self.beams.clear()
+        self.missiles.clear()
         self.death_sites.clear()
         self._elapsed = 0.0
         tanks = list(self.tanks.values())
@@ -125,8 +134,10 @@ class World:
             t.ammo = MAX_SHELLS
             t.fire_cd = 0.0
             t.respawn_in = 0.0
+            t.carry = None
             t.alive = True
             placed.setdefault(t.team, []).append(pos)
+        self.spawn_pickups()
         self.round_no += 1
         self._emit(Ev.ROUND_STARTED, "world", {
             "round": self.round_no, "seed": self.seed,
@@ -382,7 +393,220 @@ class World:
         tank.angle = tank.heading
         tank.move_heading = tank.heading
         self._sync_cell(tank)
+        self.check_pickups()
         return True
+
+    # ---- 地图道具：穿墙光束 / 遥控导弹 ----
+    def spawn_pickups(self) -> None:
+        """每张地图生成 6 个道具（穿墙光束、遥控导弹各 3 个），避开坦克与彼此。"""
+        self.pickups.clear()
+        occupied = {t.pos for t in self.tanks.values() if t.alive}
+        for kind in ("pierce_beam", "remote_missile"):
+            for _ in range(3):
+                cell = self._pickup_cell(occupied)
+                occupied.add(cell)
+                self._pickup_seq += 1
+                pid = f"pickup_{self._pickup_seq}"
+                x, y = self.arena.cell_center(*cell)
+                self.pickups[pid] = Pickup(pid, kind, cell, x, y)
+                self._emit(Ev.PICKUP_SPAWNED, pid, {"kind": kind, "pos": cell})
+
+    def _pickup_cell(self, occupied: set[Coord]) -> Coord:
+        """选一个远离坦克的空格放道具（确定性遍历 + 随机打乱候选）。"""
+        cands: list[tuple[int, Coord]] = []
+        for y in range(ROWS):
+            for x in range(COLS):
+                c = (x, y)
+                if c in occupied:
+                    continue
+                d = min((abs(x - t[0]) + abs(y - t[1]) for t in occupied), default=99)
+                if d >= 3:
+                    cands.append((d, c))
+        if not cands:
+            free = [(x, y) for y in range(ROWS)
+                    for x in range(COLS) if (x, y) not in occupied]
+            return self.rng.choice(free) if free else (1, 1)
+        far = max(d for d, _ in cands)
+        pool = [c for d, c in cands if d >= max(3, far - 2)]
+        return self.rng.choice(pool)
+
+    def check_pickups(self) -> None:
+        """坦克边缘碰到道具图标边缘即拾取（中心距 ≤ 坦克半径 + 图标半径），每人最多带一个。"""
+        if not self.pickups or self._round_reset_at is not None:
+            return
+        touch_dist = TANK_CLEARANCE + PICKUP_RADIUS
+        for t in self.tanks.values():
+            if not t.alive or t.carry is not None:
+                continue
+            for pid, p in list(self.pickups.items()):
+                if p.taken or math.hypot(t.x - p.x, t.y - p.y) > touch_dist:
+                    continue
+                p.taken = True
+                t.carry = p.kind
+                del self.pickups[pid]
+                self._emit(Ev.PICKUP_TAKEN, t.id, {
+                    "pickup": pid, "kind": p.kind, "pos": p.pos,
+                })
+                break
+
+    def fire_pierce_beam(self, tid: str, angle: float) -> bool:
+        """一次性穿墙光束：沿直线穿墙，命中路径上第一辆敌对坦克即击杀。"""
+        shooter = self.tanks.get(tid)
+        if not shooter or shooter.carry != "pierce_beam":
+            return False
+        if (not shooter.alive or self._round_reset_at is not None
+                or shooter.fire_cd > 0):
+            return False
+        ux, uy = math.cos(angle), math.sin(angle)
+        x1 = shooter.x + ux * BARREL_LEN
+        y1 = shooter.y + uy * BARREL_LEN
+        # 直线延伸到场地边界（穿墙，不反弹）
+        t_edge = float("inf")
+        for bound, v, origin in ((ARENA_W, ux, x1), (0.0, ux, x1),
+                                 (ARENA_H, uy, y1), (0.0, uy, y1)):
+            if abs(v) > 1e-9:
+                t = (bound - origin) / v
+                if t > 0:
+                    t_edge = min(t_edge, t)
+        if not math.isfinite(t_edge):
+            return False
+        x2, y2 = x1 + ux * t_edge, y1 + uy * t_edge
+        shooter.carry = None
+        shooter.fire_cd = FIRE_COOLDOWN
+        self._beam_seq = getattr(self, "_beam_seq", 0) + 1
+        self.beams.append(Beam(f"beam_{self._beam_seq}", tid, x1, y1, x2, y2))
+        self._emit(Ev.BEAM_FIRED, tid, {
+            "start": (x1, y1), "end": (x2, y2),
+        })
+        # 沿光束采样找最先命中的敌对坦克（与子弹同理一击必杀，但不受墙阻挡）
+        dist = math.hypot(x2 - x1, y2 - y1)
+        steps = max(1, int(dist / 2.0))
+        for i in range(steps + 1):
+            px = x1 + (x2 - x1) * i / steps
+            py = y1 + (y2 - y1) * i / steps
+            for tank in self.tanks.values():
+                if (not tank.alive or tank.id == tid
+                        or tank.team == shooter.team):
+                    continue
+                if self.arena.circle_hits_tank(px, py, angle,
+                                               tank.x, tank.y, tank.heading):
+                    self.apply_hit(tank, source_id=tid)
+                    return True
+        return True
+
+    def launch_missile(self, tid: str, angle: float) -> bool:
+        """发射遥控导弹：发射后坦克停在原地，导航改为控制导弹飞行。"""
+        shooter = self.tanks.get(tid)
+        if not shooter or shooter.carry != "remote_missile":
+            return False
+        if (not shooter.alive or self._round_reset_at is not None
+                or shooter.fire_cd > 0):
+            return False
+        shooter.carry = None
+        shooter.fire_cd = FIRE_COOLDOWN
+        shooter.heading = shooter.angle = shooter.move_heading = angle
+        self._bullet_seq += 1
+        mid = f"missile_{self._bullet_seq}"
+        margin = WALL_W / 2 + SHELL_R + 0.5
+        mx = shooter.x + math.cos(angle) * BARREL_LEN
+        my = shooter.y + math.sin(angle) * BARREL_LEN
+        if not self.arena.shell_fits(mx, my, margin):
+            # 贴墙朝墙发射时炮口在碰撞带内：退回坦克中心（必然合法）
+            mx, my = shooter.x, shooter.y
+        m = Missile(mid, tid, shooter.team, mx, my, angle)
+        self.missiles.append(m)
+        self._emit(Ev.MISSILE_LAUNCHED, tid, {
+            "missile": mid, "pos": (m.x, m.y), "ttl": m.ttl,
+        })
+        return True
+
+    def _escape_missile_corner(self, m: Missile) -> None:
+        """墙角卡死时选一条前方畅通的方向脱困，并短暂锁定航向。"""
+        margin = WALL_W / 2 + SHELL_R + 0.5
+        probe = 48.0
+        best, best_score = None, -1e9
+        for k in range(16):
+            ang = k * (2 * math.pi / 16)
+            ex = m.x + math.cos(ang) * probe
+            ey = m.y + math.sin(ang) * probe
+            if (self.arena.shell_fits(ex, ey, margin)
+                    and self.arena.line_clear(m.x, m.y, ex, ey, margin)):
+                diff = abs((ang - m.heading + math.pi) % (2 * math.pi) - math.pi)
+                if -diff > best_score:
+                    best_score, best = -diff, ang
+        if best is not None:
+            m.heading = best
+            m.bounce_lock = 0.45      # 足够飞离墙角，期间导航不覆盖航向
+            m.stall = 0.0
+            m.bounce_burst = 0.0
+
+    def step_missiles(self, dt: float) -> None:
+        """推进遥控导弹：细分步进 + 连续碰撞校验，绝不穿墙或卡进墙里。
+
+        每个子步只接受「目标点合法且连线不穿墙」的位移；反弹点若落在墙角相邻墙
+        碰撞带内则停在撞击前的合法位置，下一步沿反弹方向飞离。碰坦克一击必杀，
+        30s 未命中自动消失。
+        """
+        if dt <= 0 or self._round_reset_at is not None:
+            return
+        margin = WALL_W / 2 + SHELL_R + 0.5
+        remaining: list[Missile] = []
+        for m in self.missiles:
+            m.ttl -= dt
+            if m.ttl <= 0:
+                self._emit(Ev.MISSILE_EXPIRED, m.owner_id, {"missile": m.id})
+                continue
+            n = max(1, int(math.ceil(m.speed * dt / 3.0)))
+            sub = dt / n
+            victim = None
+            m.bounce_burst = max(0.0, m.bounce_burst - sub * 2.0)
+            for _ in range(n):
+                ox, oy = m.x, m.y
+                m.bounce_lock = max(0.0, m.bounce_lock - sub)
+                step = m.speed * sub
+                wall = self.arena.shell_hit_wall(ox, oy, m.heading, step)
+                if wall:
+                    px, py, new_angle, _ = wall
+                    m.heading = new_angle
+                    m.bounces += 1
+                    m.bounce_lock = 0.18   # 先沿反弹方向飞离墙面，再恢复导航控制
+                    m.bounce_burst += 1.0
+                    if (self.arena.shell_fits(px, py, margin)
+                            and self.arena.line_clear(ox, oy, px, py, margin)):
+                        m.x, m.y = px, py
+                else:
+                    nx = ox + math.cos(m.heading) * step
+                    ny = oy + math.sin(m.heading) * step
+                    if (self.arena.shell_fits(nx, ny, margin)
+                            and self.arena.line_clear(ox, oy, nx, ny, margin)):
+                        m.x, m.y = nx, ny
+                    else:
+                        m.heading += math.pi      # 兜底：漏检时原地掉头，绝不穿墙
+                        m.bounces += 1
+                        m.bounce_burst += 1.0
+                # 墙角卡死检测：几乎没动或短时间内连续反弹 → 沿畅通方向脱困
+                if math.hypot(m.x - ox, m.y - oy) < 0.35:
+                    m.stall += sub
+                else:
+                    m.stall = 0.0
+                if m.stall >= 0.12 or m.bounce_burst >= 3.0:
+                    self._escape_missile_corner(m)
+                for t in self.tanks.values():
+                    if not t.alive or t.team == m.owner_team:
+                        continue
+                    if t.id == m.owner_id and m.bounces == 0:
+                        continue
+                    if self.arena.circle_hits_tank(m.x, m.y, m.heading,
+                                                   t.x, t.y, t.heading):
+                        victim = t
+                        break
+                if victim is not None:
+                    break
+            if victim is not None:
+                self.apply_hit(victim, source_id=m.owner_id)
+                continue
+            remaining.append(m)
+        self.missiles = remaining
 
     # ---- 开火 ----
     def can_fire(self, tid: str) -> tuple[bool, str]:
@@ -412,7 +636,10 @@ class World:
 
     def fire_toward(self, tid: str, point: tuple[float, float],
                     cooldown: float | None = None) -> bool:
-        """玩家点击开火：车头与炮口先一起对准指针方向，再沿该方向出膛。"""
+        """玩家点击开火：车头与炮口先一起对准指针方向，再沿该方向出膛。
+
+        持有道具时优先使用道具：穿墙光束（一次性）/ 遥控导弹（接管导航）。
+        """
         shooter = self.tanks.get(tid)
         if not shooter:
             return False
@@ -420,6 +647,10 @@ class World:
         shooter.heading = ang
         shooter.angle = ang                      # 车头=炮口，且都指向指针方向
         shooter.move_heading = ang
+        if shooter.carry == "pierce_beam":
+            return self.fire_pierce_beam(tid, ang)
+        if shooter.carry == "remote_missile":
+            return self.launch_missile(tid, ang)
         return self._spawn_bullet(shooter, ang, cooldown=cooldown, target_label="pointer")
 
     def fire_along(self, tid: str, angle: float,
@@ -548,9 +779,31 @@ class World:
         return 1
 
     # ---- 子弹物理：飞行 / 镜面反弹 / 命中 ----
+    def _separate_tanks(self) -> None:
+        """防止两辆存活坦克模型重叠：沿连线各推开到不重合，且不穿墙。"""
+        tanks = [t for t in self.tanks.values() if t.alive]
+        min_dist = TANK_W + 2.0
+        for i in range(len(tanks)):
+            for j in range(i + 1, len(tanks)):
+                a, b = tanks[i], tanks[j]
+                dx, dy = b.x - a.x, b.y - a.y
+                d = math.hypot(dx, dy)
+                if d >= min_dist:
+                    continue
+                ux, uy = (dx / d, dy / d) if d > 1e-6 else (1.0, 0.0)
+                push = (min_dist - d) / 2.0
+                for tank, sx, sy in ((a, -ux, -uy), (b, ux, uy)):
+                    nx, ny = tank.x + sx * push, tank.y + sy * push
+                    if self.arena.tank_fits(nx, ny, tank.heading):
+                        tank.x, tank.y = nx, ny
+                        self._sync_cell(tank)
+
     def step_bullets(self, dt: float) -> None:
         if dt <= 0:
             return
+        for b in self.beams:
+            b.life -= dt
+        self.beams = [b for b in self.beams if b.life > 0]
         self._elapsed += dt
         if self._round_reset_at is not None:
             # 换图倒计时：冻结本回合，到点后随机生成下一张地图并重置双方
@@ -564,6 +817,7 @@ class World:
         for tank in self.tanks.values():
             if tank.fire_cd > 0:
                 tank.fire_cd = max(0.0, tank.fire_cd - dt)
+        self._separate_tanks()
         if not self.bullets:
             return
         max_speed = max(b.speed for b in self.bullets)
