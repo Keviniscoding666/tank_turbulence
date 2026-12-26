@@ -20,5 +20,9 @@ Thumbs.db
 .idea/
 .vscode/
 
+# PyInstaller 打包产物
+build/
+dist/
+
 # 录屏等大文件（按课程要求单独提交到 docs/video/）
 docs/video/*.mp4
