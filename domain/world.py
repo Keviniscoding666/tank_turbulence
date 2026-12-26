@@ -368,6 +368,43 @@ class World:
                 moved = True
         return moved
 
+    def unstick_tank(self, tid: str, step: float = 8.0) -> bool:
+        """物理脱困：在墙段端点/拐角被炮口卡住时，绕一圈找合法朝向并挪出一步。
+
+        优先保持当前朝向附近；若原地所有朝向都因炮口碰撞不可行，则先沿
+        360° 与半径网格找一个车身+炮口都合法的位置回退，再转向可前进方向。
+        """
+        tank = self.tanks.get(tid)
+        if not tank or not tank.alive or self._round_reset_at is not None:
+            return False
+        arena = self.arena
+
+        def try_move(x: float, y: float) -> bool:
+            base = tank.heading
+            for k in range(24):
+                ang = base + k * (math.pi / 12)
+                if not arena.tank_fits(x, y, ang):
+                    continue
+                for cand in (ang, ang + math.pi / 6, ang - math.pi / 6):
+                    if arena.tank_can_advance(x, y, cand, step, facing=ang):
+                        tank.x, tank.y = x + math.cos(cand) * step, y + math.sin(cand) * step
+                        tank.heading = tank.angle = tank.move_heading = ang
+                        self._sync_cell(tank)
+                        return True
+            return False
+
+        if try_move(tank.x, tank.y):
+            return True
+        # 原位置连一个合法朝向都没有：向外围网格找最近可容纳位置
+        for r in (6.0, 12.0, 18.0, 24.0):
+            for k in range(16):
+                ang = k * (math.pi / 8)
+                x = tank.x + math.cos(ang) * r
+                y = tank.y + math.sin(ang) * r
+                if try_move(x, y):
+                    return True
+        return False
+
     def _sync_cell(self, tank: Tank) -> None:
         old = tank.pos
         tank.pos = self.arena.world_to_cell(tank.x, tank.y)
@@ -928,8 +965,8 @@ class World:
         for y in range(ROWS):
             for x in range(COLS):
                 c = (x, y)
-                if c in occupied_by_others:
-                    continue
+                if c == me.pos or c in occupied_by_others:
+                    continue        # 排除自身所在格：撤退必须真的移动，不能原地"躲"
                 d = min((abs(x - e.pos[0]) + abs(y - e.pos[1])
                          for e in enemies), default=99)
                 cx, cy = self.arena.cell_center(x, y)

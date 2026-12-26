@@ -286,7 +286,7 @@ class PathfindingService:
         return res
 
     def compare(self, world_map: BattleMap, start: Coord, goal: Coord,
-                rounds: int = 50) -> list[PathResult]:
+                rounds: int = 50, emit: bool = True) -> list[PathResult]:
         results: list[PathResult] = []
         for name in ("bfs", "dijkstra", "astar"):
             strategy = self.strategies[name]
@@ -297,7 +297,7 @@ class PathfindingService:
                 total_ms += r.elapsed_ms
             best.elapsed_ms = total_ms / rounds
             results.append(best)
-        if self.bus:
+        if emit and self.bus:
             self.bus.publish(DomainEvent(
                 Ev.ALGO_COMPARED, "pathfinder",
                 {"results": results, "start": start, "goal": goal}))

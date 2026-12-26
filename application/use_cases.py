@@ -10,8 +10,8 @@ import random
 import time
 
 from domain.algorithms.m1_stream import EventStreamService
-from domain.algorithms.m2_retrieval import RetrievalService
-from domain.algorithms.m3_decision import DecisionService, supply_demo_items
+from domain.algorithms.m2_retrieval import RetrievalService, threat_score
+from domain.algorithms.m3_decision import DecisionService, knapsack, supply_demo_items
 from domain.algorithms.m4_pathfinding import PathfindingService
 from domain.algorithms.m5_command import CommandService, help_text
 from domain.arena import COLS, ROWS, TANK_CLEARANCE
@@ -53,7 +53,8 @@ class UseCases:
         self.drive_speed = TANK_SPEED   # 坦克行驶速度（像素/秒，导弹速度与其一致）
         self.nav_algo = "astar"
         self.player_path: dict[str, object] = {}
-        self.aim_points: dict[str, tuple[float, float]] = {}   # 鼠标指针世界坐标（车头/炮口朝向目标）
+        self.aim_points: dict[str, tuple[float, float]] = {}
+        self.last_nav_goal = None         # 当前鼠标导航目标（粗格），用于实时三算法对比   # 鼠标指针世界坐标（车头/炮口朝向目标）
         self.new_map_each_match = True   # 每局重开自动随机生成新地图（测试可关掉保持确定性）
         self.mode = "single"             # "single"=单人鼠标 vs 2 AI（AI 互攻）；"versus"=双人：P1 鼠标 / P2 A/D 转向 + W/S 前进后退 + J，无 AI
         self.wasd_tank_id: str | None = None
@@ -63,6 +64,8 @@ class UseCases:
         self._think_acc: dict[str, float] = {}
         self.ai_missile_paths: dict[str, object] = {}
         self._ai_missile_nav_acc: dict[str, float] = {}
+        self._ai_stall: dict[str, float] = {}
+        self._ai_last_pos: dict[str, tuple[float, float]] = {}
         self._move_history: list[dict] = []
 
         self.bus.subscribe(Ev.TANK_SPAWNED, self._on_tank_spawned)
@@ -91,10 +94,13 @@ class UseCases:
         self.ai.last_intent.clear()
         self.player_path.clear()
         self.aim_points.clear()
+        self.last_nav_goal = None
         self.manual_inputs.clear()
         self._think_acc.clear()
         self.ai_missile_paths.clear()
         self._ai_missile_nav_acc.clear()
+        self._ai_stall.clear()
+        self._ai_last_pos.clear()
         self._move_history.clear()
         self.last_agent_report.clear()
         self.last_report.clear()
@@ -185,6 +191,30 @@ class UseCases:
         self.world.step_bullets(dt)
         if not self.world.round_resetting:
             self.world.step_missiles(dt)
+        self._refresh_threat_view()
+
+    def _refresh_threat_view(self) -> None:
+        """每帧实时刷新侧栏三算法对比、Top-K 与 0-1 背包 DP，无需按键触发。"""
+        self.last_report["bag"] = knapsack(supply_demo_items(), BAG_CAPACITY)
+        if self.last_nav_goal is not None:
+            me = next((t for t in self.world.tanks.values()
+                       if t.human and t.alive), None)
+            if me is not None:
+                self.last_report["compare"] = self.pathfinding.compare(
+                    self.world.map, me.pos, self.last_nav_goal,
+                    rounds=1, emit=False)
+        tanks = [t for t in self.world.tanks.values() if t.alive]
+        if not tanks:
+            return
+        origin = next((t for t in tanks if t.human),
+                      next((t for t in tanks if t.team == "player"), tanks[0]))
+        foes = [t for t in tanks if t.team != origin.team]
+        if not foes:
+            return
+        method = self.last_report.get("topk_method", "heap")
+        result = self.retrieval.top_k(
+            foes, 3, lambda t: threat_score(t, origin), method)
+        self.last_report["topk"] = (result, method)
 
     # ---- 双人模式：P2 坦克式输入 ----
     def set_manual_input(self, tank_id: str, turn: float, throttle: float,
@@ -287,6 +317,16 @@ class UseCases:
             tid = tank.id
             if tid in ai_missile_owners:
                 continue                    # 发射导弹后 AI 坦克停在原地
+            # 停滞看门狗：连续 0.6s 几乎未移动则强制重决策/脱困
+            last_pos = self._ai_last_pos.get(tid)
+            moved = last_pos is None or math.hypot(
+                tank.x - last_pos[0], tank.y - last_pos[1]) > 0.5
+            self._ai_last_pos[tid] = (tank.x, tank.y)
+            self._ai_stall[tid] = (0.0 if moved
+                                   else self._ai_stall.get(tid, 0.0) + dt)
+            if self._ai_stall[tid] >= 0.6:
+                self._ai_stall[tid] = 0.0
+                self._unstuck_ai(tid)
             self._think_acc.setdefault(tid, 0.0)
             # 原目标被淘汰，或旧路径为空/不可达：下帧立即重思考，避免停在原地
             prev = self.ai.last_intent.get(tid)
@@ -369,6 +409,23 @@ class UseCases:
                                 self.world.fire_along(tid, tank.heading, cooldown=cooldown)
                         elif self.world.shot_outcome(tid, tank.heading) == "enemy":
                             self.world.fire_along(tid, tank.heading, cooldown=cooldown)
+
+    def _unstuck_ai(self, tid: str) -> None:
+        """AI 长时间未移动时先物理脱困，再重决策；若仍无路径则强制给脱困路径。"""
+        self.world.unstick_tank(tid)
+        self.ai.think(tid, "astar", source="ai_unstuck")
+        path = self.ai.last_path.get(tid)
+        if path is not None and getattr(path, "found", False) and getattr(path, "path", None):
+            return
+        me = self.world.tank(tid)
+        if not me:
+            return
+        goal = self.world.safe_tile_for(tid) or (
+            self.world.map.width - 2, self.world.map.height - 2)
+        gx, gy = self.world.arena.cell_center(*goal)
+        self.ai.last_path[tid] = self.pathfinding.plan_points(
+            self.nav_algo, self.world.fine_graph, (me.x, me.y), (gx, gy),
+            source="ai_unstuck", owner=tid)
 
     # ---- 命令分发 ----
     def execute(self, raw: str) -> list[str]:
@@ -503,6 +560,8 @@ class UseCases:
         if math.hypot(goal[0] - start[0], goal[1] - start[1]) < 8.0:
             self.player_path.pop(pid, None)
             return ""
+        # 记录当前鼠标导航目标（粗格），供侧栏实时三算法对比使用
+        self.last_nav_goal = self.world.arena.world_to_cell(goal[0], goal[1])
         pp = self.player_path.get(pid)
         if pp is not None and getattr(pp, "found", False) and pp.path:
             end = pp.path[-1]
@@ -670,6 +729,7 @@ class UseCases:
         method = cmd.arg(2, "heap")
         if method not in ("heap", "sort"):
             method = "heap"
+        self.last_report["topk_method"] = method
         tanks = [t for t in self.world.tanks.values() if t.alive]
         if not tanks:
             return "no tanks"
@@ -853,6 +913,7 @@ class UseCases:
         """每局结束后的下一回合：新地图生效，清掉旧地图上的寻路/对比面板数据。"""
         for key in ("compare", "path", "nav"):
             self.last_report.pop(key, None)
+        self.last_nav_goal = None
         self.player_path.clear()
         self.ai.last_path.clear()
         self.ai.last_intent.clear()
@@ -860,6 +921,8 @@ class UseCases:
         self._think_acc.clear()
         self.ai_missile_paths.clear()
         self._ai_missile_nav_acc.clear()
+        self._ai_stall.clear()
+        self._ai_last_pos.clear()
         for tank in self.world.tanks.values():
             self.stream.clear_entity(tank.id)
             if not tank.human:
@@ -874,6 +937,8 @@ class UseCases:
         self.ai.last_path.pop(tid, None)
         self.ai.last_intent.pop(tid, None)
         self._think_acc.pop(tid, None)
+        self._ai_stall.pop(tid, None)
+        self._ai_last_pos.pop(tid, None)
         self.player_path.pop(tid, None)
         self.aim_points.pop(tid, None)
         self.last_agent_report.pop(tid, None)

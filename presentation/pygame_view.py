@@ -1356,36 +1356,19 @@ class PygameView:
         p_score = w.scores.get("player", 0)
         e_score = w.scores.get("enemy", 0)
         e2_score = w.scores.get("enemy2", 0)
-        pill_p = pygame.Rect(258, 13, 166, 42)
-        pill_e = pygame.Rect(454, 13, 150, 42)
-        pygame.draw.rect(self.screen, C["player_soft"], pill_p, border_radius=12)
-        pygame.draw.rect(self.screen, C["player"], pill_p, 1, border_radius=12)
-        p_lab = f"玩家1 {p_score} 胜" if versus else f"玩家 {p_score} 胜"
-        e_lab = f"{e_score} 胜 玩家2" if versus else f"{e_score} 胜 AI1"
-        self._text(p_lab, 19, C["player"], pill_p.centerx,
-                   pill_p.centery - 1, bold=True, center=True)
-        self._text(":", 24, C["dim"], 438, 17, bold=True, center=True)
-        pygame.draw.rect(self.screen, C["enemy_soft"], pill_e, border_radius=12)
-        pygame.draw.rect(self.screen, C["enemy"], pill_e, 1, border_radius=12)
-        self._text(e_lab, 19, C["enemy"], pill_e.centerx,
-                   pill_e.centery - 1, bold=True, center=True)
+        # 三个比分胶囊统一尺寸与「名字 分数 胜」格式
+        p_name = "玩家1" if versus else "玩家"
+        e_name = "玩家2" if versus else "AI1"
+        pills = [(p_name, p_score, C["player_soft"], C["player"]),
+                 (e_name, e_score, C["enemy_soft"], C["enemy"])]
         if not versus:
-            pill_a2 = pygame.Rect(712, 13, 122, 42)
-            pygame.draw.rect(self.screen, C["ally_soft"], pill_a2, border_radius=12)
-            pygame.draw.rect(self.screen, C["ally"], pill_a2, 1, border_radius=12)
-            self._text(f"{e2_score} 胜 AI2", 17, C["ally"], pill_a2.centerx,
-                       pill_a2.centery - 1, bold=True, center=True)
-
-        # 玩家弹药指示
-        me = next((t for t in w.tanks.values() if t.human), None)
-        ammo = me.ammo if me and me.alive else 0
-        self._text("弹药", 12, C["dim"], 636, 16)
-        for i in range(MAX_SHELLS):
-            px, py = 636 + i * 14, 41
-            if i < ammo:
-                pygame.draw.circle(self.screen, C["player"], (px, py), 4)
-            else:
-                pygame.draw.circle(self.screen, C["line"], (px, py), 4, 1)
+            pills.append(("AI2", e2_score, C["ally_soft"], C["ally"]))
+        for i, (name, score, soft, col) in enumerate(pills):
+            pill = pygame.Rect(258 + i * 170, 13, 150, 42)
+            pygame.draw.rect(self.screen, soft, pill, border_radius=12)
+            pygame.draw.rect(self.screen, col, pill, 1, border_radius=12)
+            self._text(f"{name} {score} 胜", 19, col, pill.centerx,
+                       pill.centery - 1, bold=True, center=True)
 
         # 右侧对局信息
         m_rect = pygame.Rect(846, 12, 70, 26)
@@ -1408,14 +1391,6 @@ class PygameView:
             pygame.draw.rect(self.screen, C["accent"], badge, border_radius=13)
             self._text("● 自动演示 F5", 12, C["white"], badge.centerx,
                        badge.centery - 1, bold=True, center=True)
-
-        if versus:
-            hint = ("P1 鼠标指向/左键开火  P2 A/D 原地转向 W/S 前进后退 J 开火  Esc=暂停  F1=帮助  "
-                    "B=背包DP  T=Top-K  R=回放  F3=AI路径")
-        else:
-            hint = ("鼠标指向=车头/炮口朝向+A*寻路  左键=开火  1/2/3=切换算法  P=三算法对比  B=背包DP  "
-                    "T=Top-K  I=行为树  R=回放  F3=AI路径  F5=自动演示  F1=帮助")
-        self._text(self._fit(hint, 13, WIN_W - 40), 13, C["dim"], 20, 62)
 
     # ---- 侧栏 ----
     def _card(self, rel_x: int, rel_y: int, w: int, h: int, fill=None) -> pygame.Rect:
@@ -1472,8 +1447,8 @@ class PygameView:
 
         # ---- 三算法对比 ----
         self._card(12, 86, SIDE_W - 24, 102)
-        self._text("三算法对比", 15, C["ink"], sx + 24, sy + 92, bold=True)
-        self._mini_button("compare", "生成")
+        self._text("三算法对比 · 鼠标目标", 15, C["ink"], sx + 24, sy + 92, bold=True)
+        self._mini_button("compare", "扩散")
         report = self.app.use_cases.last_report.get("compare")
         col_x = (sx + 24, sx + 140, sx + 212, sx + SIDE_W - 18)
         if report:
@@ -1495,8 +1470,8 @@ class PygameView:
                 self._text(f"{r.cost:.0f}", 13, col, col_x[2], ry, right=True)
                 self._text(f"{r.elapsed_ms:.2f}", 13, col, col_x[3], ry, right=True)
         else:
-            self._text("按 P 或点击「生成」：同一迷宫上", 12, C["dim"], sx + 24, sy + 128)
-            self._text("BFS / Dijkstra / A* 扩展节点与耗时对比", 12, C["dim"],
+            self._text("移动鼠标即实时对比当前目标点的", 12, C["dim"], sx + 24, sy + 128)
+            self._text("BFS / Dijkstra / A* 扩展节点与耗时", 12, C["dim"],
                        sx + 24, sy + 148)
 
         # ---- AI 行为树 / 双人模式说明 ----
@@ -1579,7 +1554,7 @@ class PygameView:
             self._text(scope, 11, C["muted"], sx + SIDE_W - 18,
                        sy + bag_card_y + 89, right=True)
         else:
-            self._text("按 B 运行 0-1 背包 DP 查看最优组合与 dp 表", 12, C["dim"],
+            self._text("实时显示 0-1 背包 DP 最优组合与 dp 表", 12, C["dim"],
                        sx + 24, sy + bag_card_y + 72)
 
         # ---- 威胁 Top-K ----
@@ -1603,7 +1578,7 @@ class PygameView:
             self._text(f"方法: {'最小堆' if method == 'heap' else '快排'}", 11,
                        C["muted"], sx + SIDE_W - 74, sy + topk_y + 9, right=True)
         else:
-            self._text("按 T：heap 最小堆 / sort 快排 对比威胁排名", 12, C["dim"],
+            self._text("实时显示威胁排名 · 按 T 切换 heap 最小堆 / sort 快排", 12, C["dim"],
                        sx + 24, sy + topk_y + 36)
 
         # ---- 事件流 / 滑动窗口 ----
@@ -1625,9 +1600,6 @@ class PygameView:
             ly = sy + stream_y + 44 + i * 16
             self._text(self._fit(f"#{ev.seq} {ev.type} {ev.aggregate_id}", 12,
                                  SIDE_W - 48), 12, C["dim"], sx + 24, ly)
-
-        foot = "F1 帮助 · F3 AI路径 · F5 演示 · M 音效 · F11 全屏"
-        self._text(foot, 12, C["muted"], sx + 16, sy + 630)
 
     # ---- 底部命令台 ----
     def _draw_console(self) -> None:
